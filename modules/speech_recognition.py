@@ -8,18 +8,6 @@ def transcribe_singing(
     initial_prompt: Optional[str] = None,
     no_speech_threshold: float = 0.6,
 ) -> Dict[str, Any]:
-    """
-    Transcribes sung lyrics and word-level timestamps using OpenAI Whisper.
-
-    Args:
-        audio_path: Path to the isolated vocal track (.wav/.mp3).
-        model_size: Whisper model size ('tiny', 'base', 'small', 'medium', 'large-v3').
-        initial_prompt: Optional target lyrics or song context to reduce hallucinations.
-        no_speech_threshold: Probability threshold to filter out instrumental segments.
-
-    Returns:
-        Dictionary containing full transcribed lyrics, phrase segments, and word timestamps.
-    """
     model = whisper.load_model(model_size)
 
     result = model.transcribe(
