@@ -7,11 +7,6 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
 class QwenVocalCoach:
-    """
-    Generates structured vocal coaching feedback and targeted exercises
-    using Qwen 2.5 (via local Hugging Face Transformers or HF Inference API).
-    """
-
     def __init__(self, model_id: str = "Qwen/Qwen2.5-3B-Instruct", use_api: bool = False):
         self.model_id = model_id
         self.use_api = use_api
@@ -39,10 +34,6 @@ class QwenVocalCoach:
             )
 
     def generate_feedback(self, performance_data: Dict[str, Any]) -> str:
-        """
-        Accepts combined analysis results (speech recognition + pitch/audio metrics)
-        and returns readable coaching feedback and exercise recommendations.
-        """
         user_prompt = (
             "Here are the structured analysis results from the singer's latest take:\n\n"
             f"```json\n{json.dumps(performance_data, indent=2)}\n```\n\n"
