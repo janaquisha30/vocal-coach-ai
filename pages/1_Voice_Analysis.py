@@ -1,14 +1,18 @@
 import sys
 from pathlib import Path
-sys.path.append(str(Path(__file__).parent.parent))
+_root = str(Path(__file__).parent.parent)
+if _root not in sys.path:
+    sys.path.append(_root)
 
 import streamlit as st
 
 import ai
 import audio_utils as au
+import db
 from shared import setup, audio_source, b64
 
 setup("Voice Analysis")
+db.init_db()
 st.caption("Record or upload your singing. HarmonAIz detects your pitch, stability and vocal range.")
 
 COACH_LOGO = Path(__file__).parent.parent / "assets" / "coach_logo.png"
@@ -75,6 +79,8 @@ if st.button("Analyze my singing", type="primary"):
         res["accuracy"], res["bias"] = (au.accuracy_vs_reference(res["midi"], ref_midi, 50, allow_oct)
                                         if ref_midi is not None else (None, None))
         st.session_state["va"] = res
+        db.add_session("Voice Analysis", res["duration"], res["accuracy"], res["stability_label"],
+                       au.note_name(res["low"]), au.note_name(res["high"]))
         st.session_state["va_chat"] = []          # a new result starts a fresh conversation
 
 res = st.session_state.get("va")

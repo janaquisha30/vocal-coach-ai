@@ -2,8 +2,8 @@
 Pitch detection (librosa.pyin) is digital signal processing, not machine learning.
 The voice classifier is a rule-based system."""
 import io
+import re
 
-import librosa
 import numpy as np
 import soundfile as sf
 from matplotlib.figure import Figure
@@ -23,20 +23,32 @@ VOICE_GROUPS = {"Female": ["Soprano", "Mezzo-soprano", "Alto"],
                 "Male": ["Tenor", "Baritone", "Bass"]}
 
 
+_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+_FLATS = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#"}
+
+
 def note_name(midi):
-    return librosa.midi_to_note(int(round(midi)), unicode=False)
+    """MIDI number -> 'C4' (plain Python, so showing a note never needs librosa)."""
+    m = int(round(midi))
+    return f"{_NAMES[m % 12]}{m // 12 - 1}"
 
 
 def name_to_midi(name):
-    return int(librosa.note_to_midi(name))
+    """'C#4' (or 'Db4') -> MIDI number."""
+    letter, acc, octave = re.fullmatch(r"([A-Ga-g])([#b]?)(-?\d+)", name.strip()).groups()
+    n = letter.upper() + acc
+    n = _FLATS.get(n, n)
+    return _NAMES.index(n) + 12 * (int(octave) + 1)
 
 
 def load_audio(uploaded):
+    import librosa          # imported here: it is slow to load, so pages open faster without it
     y, sr = librosa.load(io.BytesIO(uploaded.getvalue()), sr=SR, mono=True)
     return y, sr
 
 
 def extract_pitch(y, sr=SR):
+    import librosa
     y, _ = librosa.effects.trim(y, top_db=35)
     peak = float(np.max(np.abs(y))) if len(y) else 0.0
     if peak > 0:
@@ -153,7 +165,7 @@ def feedback(res):
 
 
 def _tone(midi, seconds, sr=SR):
-    f = float(librosa.midi_to_hz(midi))
+    f = 440.0 * 2 ** ((float(midi) - 69) / 12)
     t = np.linspace(0, seconds, int(sr * seconds), endpoint=False)
     y = 0.35 * np.sin(2 * np.pi * f * t) + 0.10 * np.sin(4 * np.pi * f * t)
     k = min(int(0.03 * sr), len(y) // 2)

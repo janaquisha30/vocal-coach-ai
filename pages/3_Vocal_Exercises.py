@@ -2,7 +2,9 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-sys.path.append(str(Path(__file__).parent.parent))
+_root = str(Path(__file__).parent.parent)
+if _root not in sys.path:
+    sys.path.append(_root)
 
 import pandas as pd
 import streamlit as st
@@ -213,6 +215,8 @@ if res:
                         "Average error": "—" if n["avgCents"] is None else f"{n['avgCents']:+d} cents"} for n in res["notes"]])
     st.dataframe(df, use_container_width=True, hide_index=True)
     st.write(au.feedback({"accuracy": res["accuracy"], "bias": res["bias"], "stability_label": lab}))
+    db.add_session(f"Vocal Exercises: {choice}", res.get("duration", 0), res["accuracy"], None if lab == "n/a" else lab,
+                   key=res["id"])     # key: the live result stays on screen across reruns, save it once
 
 # ---------- Fallback: record first, then check ----------
 # The checked result is kept in session state, so it stays on screen while you chat with the coach.
@@ -235,6 +239,8 @@ if choice != "Vocal Scales":
                 r2["accuracy"], r2["bias"] = au.accuracy_vs_reference(r2["midi"], target, TOL[level], allow_oct)
                 st.session_state["ex_fb"] = {"choice": choice, "target": target, "n": st.session_state.get("ex_fb_n", 0) + 1, "res": r2}
                 st.session_state["ex_fb_n"] = st.session_state["ex_fb"]["n"]
+                db.add_session(f"Vocal Exercises: {choice} (recorded)", len(y) / sr, r2["accuracy"], r2["stability_label"],
+                               au.note_name(r2["low"]), au.note_name(r2["high"]))
         saved = st.session_state.get("ex_fb")
         if saved and saved["choice"] == choice and saved["target"] == target:
             fb = saved["res"]

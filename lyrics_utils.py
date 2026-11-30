@@ -3,6 +3,7 @@ Whisper is a machine-learning model, unlike the pitch detection in audio_utils.p
 It is optional: if `openai-whisper` or `ffmpeg` is missing, the app still works without lyric checks."""
 import difflib
 import html
+import importlib.util
 import os
 import re
 import shutil
@@ -11,12 +12,9 @@ from pathlib import Path
 
 import streamlit as st
 
-try:
-    import whisper
-    WHISPER_OK = True
-except Exception:  # not installed, or its dependencies failed to import
-    whisper = None
-    WHISPER_OK = False
+# find_spec only checks that the package is installed. Importing whisper loads PyTorch (many seconds),
+# so that import is postponed until a lyric check is actually run.
+WHISPER_OK = importlib.util.find_spec("whisper") is not None
 
 
 def ffmpeg_ok():
@@ -26,6 +24,7 @@ def ffmpeg_ok():
 
 @st.cache_resource(show_spinner="Loading the Whisper model (the first run downloads it)…")
 def _load_model(size):
+    import whisper
     return whisper.load_model(size)
 
 

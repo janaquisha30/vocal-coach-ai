@@ -2,15 +2,13 @@
 - A small built-in library (public-domain songs) with syllable-level lyrics.
 - MIDI import (melody notes) with optional synced lyrics from LRCLIB.
 Only use songs, MIDI files and lyrics you have permission to use."""
+import importlib.util
 import io
 import re
 
-try:
-    import pretty_midi
-    MIDI_OK, MIDI_ERR = True, ""
-except Exception as _e:  # not installed, or its dependencies failed to import
-    pretty_midi = None
-    MIDI_OK, MIDI_ERR = False, str(_e)
+# Only checks that pretty_midi is installed; it is imported when a MIDI file is actually read (faster page loads).
+MIDI_OK = importlib.util.find_spec("pretty_midi") is not None
+MIDI_ERR = "" if MIDI_OK else "pretty_midi is not installed"
 
 _NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
@@ -104,6 +102,7 @@ def _skyline(notes, min_dur=0.1):
 
 def midi_tracks(data):
     """Melody candidates in a MIDI file, with a suggested best guess (highest 'score')."""
+    import pretty_midi
     pm = pretty_midi.PrettyMIDI(io.BytesIO(data))
     out = []
     for i, inst in enumerate(pm.instruments):
@@ -139,6 +138,7 @@ def parse_lrc(text):
 
 
 def build_midi(data, idx, start_s=0.0, length_s=40.0, shift=0, lead=3.0, lrc_text="", offset=0.0):
+    import pretty_midi
     pm = pretty_midi.PrettyMIDI(io.BytesIO(data))
     t0, t1 = float(start_s), float(start_s) + float(length_s)
     notes = []

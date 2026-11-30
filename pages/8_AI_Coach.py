@@ -1,13 +1,15 @@
 import sys
 from pathlib import Path
-sys.path.append(str(Path(__file__).parent.parent))
+_root = str(Path(__file__).parent.parent)
+if _root not in sys.path:
+    sys.path.append(_root)
 
 import streamlit as st
 
 import ai
 import coach_logic as cl
 import db
-from shared import setup, fmt_date, fmt_duration
+from shared import setup, fmt_duration
 
 setup("AI Vocal Coach")
 db.init_db()
@@ -20,25 +22,31 @@ SYSTEM = """You are the AI Vocal Coach inside HarmonAIz, a singing-practice app.
 Give clear, friendly, practical advice on singing technique, warm-ups, pitch accuracy, breath support, range and practice routines.
 Keep answers short (under about 200 words) unless the user asks for more, and suggest one concrete next exercise when it helps.
 HarmonAIz features you can point to: Voice Analysis, Voice Classifier, Vocal Exercises (warm-ups, pitch matching, scales, sustained notes, high/low notes), Song Practice, My Progress.
-Use the user's saved results below only when relevant, and never invent results that are not listed. Pitch accuracy needs a reference note; the voice type is only a rule-based estimate, not a professional assessment.
+History only covers the current visit (it is not saved afterwards), so talk about progress "so far today", never about past days or weeks.
+Use the user's results from this visit (listed below) only when relevant, and never invent results that are not listed. Pitch accuracy needs a reference note; the voice type is only a rule-based estimate, not a professional assessment.
 You are not a doctor. If the user mentions pain, persistent hoarseness or voice loss, advise resting the voice and seeing a doctor or voice professional.
 
 {history}"""
 
 
 def history_context():
+    """Practice log of THIS visit (kept in the browser tab only), oldest first, plus a simple accuracy trend."""
     s = db.get_stats()
     if not s["sessions"]:
-        return "Saved results: none yet (the user is new)."
-    acc = f"{s['avg_accuracy']:.0f}%" if s["avg_accuracy"] is not None else "n/a"
-    lines = [f"Saved results: {s['sessions']} sessions, {fmt_duration(s['seconds'])} total, average pitch accuracy {acc}."]
+        return "Practice log for this visit: nothing yet (the user has just started)."
+    rows = list(reversed(db.all_sessions()))
+    lines = [f"Practice log for THIS visit only: {s['sessions']} results" +
+             (f", {fmt_duration(s['seconds'])} of logged practice" if s["seconds"] else "") + "."]
+    accs = [r["accuracy"] for r in rows if r["accuracy"] is not None]
+    if len(accs) >= 2:
+        lines.append(f"Pitch accuracy went from {accs[0]:.0f}% (first result) to {accs[-1]:.0f}% (latest), average {sum(accs) / len(accs):.0f}%.")
     vt, rng = db.latest_voice_type(), db.latest_range()
     if vt:
         lines.append(f"Latest estimated voice type: {vt}.")
     if rng:
         lines.append(f"Latest detected range: {rng[0]} to {rng[1]}.")
-    for r in db.recent(8):
-        bits = [r["kind"], fmt_date(r["created_at"])]
+    for r in rows[-10:]:
+        bits = [r["created_at"][11:16], r["kind"]]
         if r["accuracy"] is not None:
             bits.append(f"accuracy {r['accuracy']:.0f}%")
         if r["stability"]:
@@ -56,8 +64,8 @@ if not ai.get_key():
     st.stop()
 
 with st.container(key="coach_ctx"):
-    use_history = st.toggle("Include my saved practice results as context", value=True)
-    st.caption("A short summary of your saved history and this visit's results is shared with the AI so its advice fits you.")
+    use_history = st.toggle("Include my results from this visit as context", value=True)
+    st.caption("A short summary of what you have practiced during this visit is shared with the AI so its advice fits you. Nothing is kept after you close the tab.")
 st.markdown('<div class="fine-print">AI can make mistakes and is not medical advice. '
             'Your messages are sent to an online AI service to write replies.</div>', unsafe_allow_html=True)
 
@@ -66,7 +74,7 @@ if "chat" not in st.session_state:
 
 
 def stream_reply(messages):
-    ctx = (history_context() + "\n" + cl.summarize_session(st.session_state)) if use_history else "Saved results: not shared by the user."
+    ctx = (history_context() + "\n" + cl.summarize_session(st.session_state)) if use_history else "Results: not shared by the user."
     system = SYSTEM.format(history=ctx)
     yield from ai.stream(system, messages, max_tokens=700)
 

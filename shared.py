@@ -339,6 +339,21 @@ TOPBAR_CSS = """
 @media (max-width: 560px) {
     .st-key-topbar a[data-testid="stPageLink-NavLink"] { min-width: 42px; padding: 0 8px; }
     .st-key-topbar a[data-testid="stPageLink-NavLink"] [data-testid="stMarkdownContainer"] { display: none !important; } }
+
+/* ---- Equal spacing for the nav pills ---- */
+/* 1. Columns and everything inside them hug their content, so nothing stretches or overflows into a neighbour */
+.st-key-topbar [data-testid="stColumn"] > div,
+.st-key-topbar [data-testid="stColumn"] [data-testid="stElementContainer"],
+.st-key-topbar [data-testid="stColumn"] [data-testid="stPageLink"] { width: auto !important; min-width: 0 !important; }
+.st-key-topbar [data-testid="stColumn"]:not(:first-child) { flex: 0 0 auto !important; }
+
+/* 2. One gap value between all four links */
+.st-key-topbar [data-testid="stHorizontalBlock"] { gap: 10px !important; }
+
+/* 3. Every pill has the same width, so the gaps look identical whatever the label length */
+@media (min-width: 641px) {
+    .st-key-topbar a[data-testid="stPageLink-NavLink"] { min-width: 150px; justify-content: center; box-sizing: border-box; }
+}
 """
 
 # page title -> (colour key, icon path from the Material icon set, one-line description)
@@ -392,10 +407,17 @@ def _card_css():
     return "".join(out)
 
 
-@st.cache_data
+@st.cache_resource
 def b64(name):
     mime = "image/png" if name.endswith(".png") else "image/jpeg"
     return f"data:{mime};base64," + base64.b64encode((ASSETS / name).read_bytes()).decode()
+
+
+@st.cache_resource
+def _page_css():
+    """The full stylesheet, built once instead of on every rerun."""
+    css = "\n".join(line for line in (BASE_CSS + TOPBAR_CSS + _card_css() + _header_css()).splitlines() if line.strip())
+    return css.replace("__WAVE__", b64("wave.png"))
 
 
 def setup(title, back=True):
@@ -405,16 +427,16 @@ def setup(title, back=True):
     # CSS + header. The header uses st.page_link (not <a href>) so navigating never reloads the page,
     # which keeps the session (and the AI Coach chat) alive.
     logo_url = b64("logo.png")
-    css = "\n".join(line for line in (BASE_CSS + TOPBAR_CSS + _card_css() + _header_css()).splitlines() if line.strip())
-    css = css.replace("__WAVE__", b64("wave.png"))
-    st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
+    st.markdown(f"<style>{_page_css()}</style>", unsafe_allow_html=True)
     with st.container(key="topbar"):
-        c1, c2, c3, c4 = st.columns([6, 1.4, 1.4, 1.4], vertical_alignment="center")
+        c1, c2, c3, c5, c4 = st.columns([5, 1.4, 1.4, 1.6, 1.4], vertical_alignment="center")
         c1.markdown(f'<div class="brand"><img src="{logo_url}" alt="HarmonAIz"></div>', unsafe_allow_html=True)
         with c2:
             st.page_link("app.py", label="Home", icon=":material/home:", help="Home")
         with c3:
             st.page_link("pages/8_AI_Coach.py", label="AI Coach", icon=":material/smart_toy:", help="AI Coach")
+        with c5:
+            st.page_link("pages/5_My_Progress.py", label="My Progress", icon=":material/show_chart:", help="My Progress")
         with c4:
             st.page_link("pages/6_Settings.py", label="Settings", icon=":material/settings:", help="Settings")
 
@@ -431,7 +453,7 @@ def setup(title, back=True):
         print("[coach] could not render:", e)
 
 
-@st.cache_data
+@st.cache_resource
 def card_image(key):
     """Card picture for a feature: assets/<key>.png (or .jpg / .jpeg), as a data URI.
     Transparent borders around a PNG are cropped off so the picture fills its frame evenly."""

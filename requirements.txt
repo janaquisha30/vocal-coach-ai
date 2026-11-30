@@ -6,6 +6,8 @@ soundfile
 matplotlib
 pandas
 pillow
-openai-whisper
-pretty_midi
 requests
+pretty_midi
+setuptools<81
+openai-whisper
+torch

@@ -6,9 +6,11 @@ import streamlit as st
 
 import ai
 import audio_utils as au
+import db
 from shared import setup, audio_source, b64
 
 setup("Voice Type Classifier")
+db.init_db()
 st.caption("Estimates your voice type (Soprano, Mezzo-soprano, Alto, Tenor, Baritone or Bass) from your comfortable singing range.")
 
 COACH_LOGO = Path(__file__).parent.parent / "assets" / "coach_logo.png"
@@ -74,6 +76,9 @@ if st.button("Estimate my voice type", type="primary"):
     else:
         res["duration"] = len(y) / sr
         st.session_state["vc"] = res
+        vt = au.classify_voice(res["low"], res["high"], group)
+        db.add_session("Voice Classifier", res["duration"], None, res["stability_label"], au.note_name(res["low"]),
+                       au.note_name(res["high"]), vt["type"] if vt["confidence"] != "low" else None)
         st.session_state["vc_chat"] = []          # a new result starts a fresh conversation
 
 res = st.session_state.get("vc")

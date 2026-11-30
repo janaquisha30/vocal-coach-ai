@@ -2,19 +2,23 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-sys.path.append(str(Path(__file__).parent.parent))
+_root = str(Path(__file__).parent.parent)
+if _root not in sys.path:
+    sys.path.append(_root)
 
 import pandas as pd
 import streamlit as st
 
 import ai
 import audio_utils as au
+import db
 import lyrics_utils as lu
 import songs
 from shared import setup, audio_source, b64
 from trainer import pitch_trainer
 
 setup("Song Practice")
+db.init_db()
 
 # how close (in cents, 100 = one semitone) you must be to the note: songs move fast, so this is more forgiving than exercises
 TOL = {"Beginner": 100, "Intermediate": 70, "Advanced": 45}
@@ -37,6 +41,12 @@ Song and results:
 {facts}"""
 Q_RESULT = ["Explain my results", "Which lines should I work on?", "Why do I go off pitch in some lines?", "What should I practice next?"]
 Q_START = ["How should I practice this song?", "How do I pick the right key shift?", "Why do I need headphones?", "How do I stay on pitch while reading lyrics?"]
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def preview(notes, lead):
+    """The synthesized melody, computed once per song / key shift instead of on every rerun."""
+    return songs.preview_wav(notes, lead)
 
 
 def stability_label(c):
@@ -120,7 +130,7 @@ if not notes:
 
 # ---------- Listen first ----------
 with st.expander("Listen to the melody first"):
-    st.audio(songs.preview_wav(notes, LEAD), format="audio/wav")
+    st.audio(preview(notes, LEAD), format="audio/wav")
     st.caption("A simple synthesized melody so you know how it goes.")
 
 # ---------- Live karaoke trainer ----------
@@ -164,6 +174,8 @@ if res:
                                     "Average error": "—" if n["avgCents"] is None else f"{n['avgCents']:+d} cents"} for n in per]),
                      use_container_width=True, hide_index=True)
     st.write(au.feedback({"accuracy": res["accuracy"], "bias": res["bias"], "stability_label": lab}))
+    db.add_session(f"Song Practice: {title}", res.get("duration", 0), res["accuracy"], None if lab == "n/a" else lab,
+                   key=res["id"])     # key: the live result stays on screen across reruns, save it once
 
 # ---------- Alternative: record the whole song (adds the Whisper lyric check) ----------
 plain = built["plain"]
@@ -180,7 +192,7 @@ with st.expander("Prefer to record the whole song? (also checks your lyrics)"):
     else:
         st.caption("Lyric check is off: install `openai-whisper` and `ffmpeg` to turn it on (see setup notes).")
 
-    st.audio(songs.preview_wav(notes, LEAD), format="audio/wav")
+    st.audio(preview(notes, LEAD), format="audio/wav")
     source = audio_source("sp", "Sing the song")
     if source is not None and st.button("Analyze my performance", type="primary", key="sp_rec_analyze"):
         try:
@@ -198,6 +210,8 @@ with st.expander("Prefer to record the whole song? (also checks your lyrics)"):
             rec["n"] = st.session_state.get("sp_n", 0) + 1
             st.session_state["sp_n"] = rec["n"]
             st.session_state["sp"] = rec
+            db.add_session(f"Song Practice: {title} (recorded)", rec["duration"], rec["accuracy"], rec["stability_label"],
+                           au.note_name(rec["low"]), au.note_name(rec["high"]))
             st.session_state.pop("sp_lyrics", None)
             if lyr_on:
                 with st.spinner("Checking your lyrics…"):
