@@ -2,6 +2,8 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
+import hashlib
+
 import streamlit as st
 
 import ai
@@ -15,6 +17,7 @@ st.caption("Estimates your voice type (Soprano, Mezzo-soprano, Alto, Tenor, Bari
 
 COACH_LOGO = Path(__file__).parent.parent / "assets" / "coach_logo.png"
 AVATAR = str(COACH_LOGO) if COACH_LOGO.exists() else None
+MAX_SECONDS = 60      # longer recordings are cut here: pitch tracking is slow on long files
 QUESTIONS = ["Explain my voice type", "Why did I get this result?",
              "What songs suit my voice type?", "How can I safely extend my range?"]
 VC_SYSTEM = """You are the AI Vocal Coach inside HarmonAIz. The user just ran the Voice Classifier and the results are below.
@@ -31,6 +34,30 @@ Voice Classifier results:
 GROUPS = {"Female voice (Soprano, Mezzo-soprano, Alto)": "Female",
           "Male voice (Tenor, Baritone, Bass)": "Male",
           "Not sure (compare all types)": None}
+
+
+class _Bytes:
+    """Lets au.load_audio read plain bytes (it only needs .getvalue())."""
+    def __init__(self, data):
+        self._data = data
+
+    def getvalue(self):
+        return self._data
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def analyze_bytes(data):
+    """Range analysis of one recording, cached on the audio bytes (pressing the button again is instant).
+    Returns None when too little singing is found. Raises if the file cannot be read (errors are not cached)."""
+    y, sr = au.load_audio(_Bytes(data))
+    truncated = len(y) > MAX_SECONDS * sr
+    if truncated:
+        y = y[:int(MAX_SECONDS * sr)]
+    res = au.analyze_recording(y, sr)
+    if res is not None:
+        res["duration"] = len(y) / sr
+        res["truncated"] = truncated
+    return res
 
 
 def result_facts(r):
@@ -58,40 +85,56 @@ choice = st.radio("Which voice should I compare you with?", list(GROUPS), horizo
 group = GROUPS[choice]
 
 source = audio_source("vc", "Sing low → middle → high")
-if source is None:
+data = source.getvalue() if source is not None else None
+if source is not None and not data:
+    st.warning("That audio file is empty. Record again or choose another file.")
+    data = None
+sig = hashlib.md5(data).hexdigest() if data else None      # identifies "this recording", to spot a changed one
+
+# Nothing recorded and nothing analyzed yet: wait. (An existing result stays visible if the recording is cleared.)
+if sig is None and not st.session_state.get("vc"):
     st.info("Record or upload audio to begin.")
     st.stop()
 
-if st.button("Estimate my voice type", type="primary"):
-    with st.spinner("Analyzing…"):
-        try:
-            y, sr = au.load_audio(source)
-            res = au.analyze_recording(y, sr)
-        except Exception as e:
-            res = None
-            st.error(f"Could not read this audio: {e}")
-    if res is None:
-        st.warning("Not enough singing detected. Try again closer to the microphone in a quiet room.")
+if st.button("Estimate my voice type", type="primary", disabled=sig is None):
+    try:
+        with st.spinner("Analyzing…"):
+            res = analyze_bytes(data)
+    except Exception as e:
         st.session_state.pop("vc", None)
+        st.error(f"Could not read this audio ({e}). Try a WAV file, or record again.")
     else:
-        res["duration"] = len(y) / sr
-        st.session_state["vc"] = res
-        vt = au.classify_voice(res["low"], res["high"], group)
-        db.add_session("Voice Classifier", res["duration"], None, res["stability_label"], au.note_name(res["low"]),
-                       au.note_name(res["high"]), vt["type"] if vt["confidence"] != "low" else None)
-        st.session_state["vc_chat"] = []          # a new result starts a fresh conversation
+        if res is None:
+            st.session_state.pop("vc", None)
+            st.warning("Not enough singing detected. Try again closer to the microphone in a quiet room.")
+        else:
+            res = dict(res)                       # the cached copy must not be modified
+            res["sig"] = sig
+            st.session_state["vc"] = res
+            vt = au.classify_voice(res["low"], res["high"], group)
+            # key: pressing the button twice on the same recording saves one history row, not two
+            db.add_session("Voice Classifier", res["duration"], None, res["stability_label"], au.note_name(res["low"]),
+                           au.note_name(res["high"]), vt["type"] if vt["confidence"] != "low" else None,
+                           key=f"vc-{sig}")
+            st.session_state["vc_chat"] = []      # a new result starts a fresh conversation
 
 res = st.session_state.get("vc")
 if res:
     # The type is recomputed from the saved range, so changing the choice above updates the result without re-recording.
     res.update(au.classify_voice(res["low"], res["high"], group))
     res["group_label"] = choice
+    # Keep My Progress in step when the choice above changes the type without re-recording.
+    db.set_last_voice_type("Voice Classifier", res["type"] if res["confidence"] != "low" else None)
     if st.session_state.get("vc_sig") != (group, res["type"]):
         st.session_state["vc_sig"] = (group, res["type"])
         st.session_state["vc_chat"] = []
     low_n, high_n = au.note_name(res["low"]), au.note_name(res["high"])
 
     # ---------- Results ----------
+    if sig is not None and res.get("sig") != sig:
+        st.warning("You changed the recording since this analysis. Press **Estimate my voice type** to update the result.")
+    if res.get("truncated"):
+        st.caption(f"Only the first {MAX_SECONDS} seconds of this recording were analyzed.")
     with st.container(border=True):
         st.markdown("<p class='muted' style='text-align:center'>Your estimated voice type</p>", unsafe_allow_html=True)
         st.markdown(f"<p class='bigtype'>{res['type']}</p>", unsafe_allow_html=True)

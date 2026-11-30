@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 from datetime import datetime
 from pathlib import Path
@@ -201,6 +202,9 @@ header[data-testid="stHeader"] { display: none !important; }
 .rangefill { position: absolute; top: 0; height: 14px; background: #c4a1ff; border-radius: 8px; }
 .bigtype { font-size: 2.4rem; font-weight: 700; text-align: center; margin: 0; }
 
+/* Same hint-overlap fix for the coach forms on the Voice Analysis and Voice Classifier pages */
+[data-testid="stForm"] [data-testid="InputInstructions"] { display: none !important; }
+
 /* AI Coach page intro */
 .coach-intro { padding: 2px 0 18px; }
 .coach-intro .lead { font-size: 1.2rem; line-height: 1.5; color: #e6dcff; margin: 0 0 16px; max-width: 640px; }
@@ -341,16 +345,11 @@ TOPBAR_CSS = """
     .st-key-topbar a[data-testid="stPageLink-NavLink"] [data-testid="stMarkdownContainer"] { display: none !important; } }
 
 /* ---- Equal spacing for the nav pills ---- */
-/* 1. Columns and everything inside them hug their content, so nothing stretches or overflows into a neighbour */
 .st-key-topbar [data-testid="stColumn"] > div,
 .st-key-topbar [data-testid="stColumn"] [data-testid="stElementContainer"],
 .st-key-topbar [data-testid="stColumn"] [data-testid="stPageLink"] { width: auto !important; min-width: 0 !important; }
 .st-key-topbar [data-testid="stColumn"]:not(:first-child) { flex: 0 0 auto !important; }
-
-/* 2. One gap value between all four links */
 .st-key-topbar [data-testid="stHorizontalBlock"] { gap: 10px !important; }
-
-/* 3. Every pill has the same width, so the gaps look identical whatever the label length */
 @media (min-width: 641px) {
     .st-key-topbar a[data-testid="stPageLink-NavLink"] { min-width: 150px; justify-content: center; box-sizing: border-box; }
 }
@@ -420,9 +419,14 @@ def _page_css():
     return css.replace("__WAVE__", b64("wave.png"))
 
 
+@st.cache_resource
+def _favicon():
+    return Image.open(ASSETS / "favicon.png")
+
+
 def setup(title, back=True):
     """Call first on every page. Renders the true sticky header and the Back button."""
-    st.set_page_config(page_title=f"{title} · HarmonAIz", page_icon=Image.open(ASSETS / "favicon.png"), layout="wide")
+    st.set_page_config(page_title=f"{title} · HarmonAIz", page_icon=_favicon(), layout="wide")
     
     # CSS + header. The header uses st.page_link (not <a href>) so navigating never reloads the page,
     # which keeps the session (and the AI Coach chat) alive.
@@ -485,13 +489,42 @@ def feature_card(key, title, desc, button, target):
         st.page_link(target, label=button)
 
 
+def _file_id(f):
+    """Stable identity of a recorded/uploaded file, so a new one can be told apart from the old one."""
+    if f is None:
+        return None
+    fid = getattr(f, "file_id", None)
+    return fid if fid is not None else hashlib.md5(f.getvalue()).hexdigest()
+
+
 def audio_source(key, label="Record your voice"):
+    """Record tab + Upload tab. Returns the input the user used LAST: a new recording or a newly chosen file.
+    Streamlit cannot tell which tab is open, so this watches which input changed most recently. Removing that input
+    (the x on the recorder or on the uploaded file) hands over to the other one, if it still has audio."""
     t1, t2 = st.tabs(["Record", "Upload"])
     with t1:
         rec = st.audio_input(label, key=f"{key}_rec")
     with t2:
         up = st.file_uploader("Upload an audio file", type=["wav", "mp3", "flac", "ogg"], key=f"{key}_up")
-    return rec if rec is not None else up
+
+    seen = st.session_state.setdefault(f"_{key}_src", {"rec": None, "up": None, "last": None})
+    for name, f in (("rec", rec), ("up", up)):
+        fid = _file_id(f)
+        if fid != seen[name]:
+            seen[name] = fid
+            if fid is not None:
+                seen["last"] = name           # something new arrived here, so this is the input in use now
+    if rec is None and up is None:
+        seen["last"] = None
+        return None
+    if rec is None:
+        return up
+    if up is None:
+        return rec
+    use_rec = seen["last"] == "rec"
+    st.caption(f"Using your {'recording' if use_rec else 'uploaded file'}. "
+               f"Remove it to use the {'uploaded file' if use_rec else 'recording'} instead.")
+    return rec if use_rec else up
 
 
 def fmt_duration(seconds):

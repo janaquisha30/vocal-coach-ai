@@ -47,17 +47,94 @@ def load_audio(uploaded):
     return y, sr
 
 
-def extract_pitch(y, sr=SR):
+HIGHPASS_HZ = 70        # below the lowest singable note (C2 = 65 Hz is only a rare bass note; E2 = 82 Hz is typical): removes rumble and mains hum
+GATE_MARGIN = 3.0       # a frame must be this many times louder than the background noise floor to count as singing
+MIN_VOICED_PROB = 0.6   # pyin must be at least this sure the frame is a pitched voice
+
+
+def highpass(y, sr=SR, cutoff=HIGHPASS_HZ, order=4):
+    """Zero-phase Butterworth high-pass: cuts low-frequency rumble, fan/AC hum and mic handling noise."""
+    from scipy.signal import butter, sosfiltfilt
+    if len(y) < 64:
+        return y
+    sos = butter(order, cutoff, btype="highpass", fs=sr, output="sos")
+    return sosfiltfilt(sos, y).astype(y.dtype, copy=False)
+
+
+def frame_rms(y, frame_length=2048, hop=HOP):
+    """RMS per frame, framed exactly like librosa.pyin (centered), so index i matches pitch frame i."""
+    pad = frame_length // 2
+    yp = np.pad(y, pad, mode="reflect") if len(y) > pad else np.pad(y, pad)
+    n = 1 + len(y) // hop
+    idx = np.arange(frame_length)[None, :] + hop * np.arange(n)[:, None]
+    idx = np.minimum(idx, len(yp) - 1)
+    return np.sqrt(np.mean(yp[idx] ** 2, axis=1))
+
+
+def voice_gate(rms):
+    """Boolean mask of frames loud enough to be singing, not background noise.
+    The noise floor is the quiet end of the recording (10th percentile). The threshold sits a few times above it,
+    but is kept between 4% and 25% of the loud (95th percentile) level so that a recording with no pauses
+    does not gate its own singing and a very clean recording does not gate soft notes."""
+    if len(rms) == 0:
+        return np.zeros(0, dtype=bool)
+    loud = float(np.percentile(rms, 95))
+    floor = float(np.percentile(rms, 10))
+    thr = float(np.clip(floor * GATE_MARGIN, 0.04 * loud, 0.25 * loud))
+    return rms > thr
+
+
+def despike(midi, max_run=3, jump=3.0, context=8):
+    """Remove short blips from a pitch track. A run of at most `max_run` frames (consecutive voiced frames that differ by
+    less than `jump` semitones; 3 frames is about 70 ms) is dropped when it sits `jump` or more semitones away from the
+    median of the voiced frames around it: that is a noise burst or a tracking error (octave jump), not a sung note.
+    Real notes are longer than this, and runs with too little voiced context around them are left alone."""
+    out = midi.copy()
+    n, i = len(midi), 0
+    while i < n:
+        if np.isnan(midi[i]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and not np.isnan(midi[j + 1]) and abs(midi[j + 1] - midi[j]) < jump:
+            j += 1
+        if j - i + 1 <= max_run:
+            around = np.concatenate([midi[max(0, i - context):i], midi[j + 1:j + 1 + context]])
+            around = around[~np.isnan(around)]
+            if len(around) >= 4 and abs(np.median(around) - np.median(midi[i:j + 1])) >= jump:
+                out[i:j + 1] = np.nan
+        i = j + 1
+    return out
+
+
+def extract_pitch(y, sr=SR, denoise=True, lo_midi=None, hi_midi=None, despike_runs=0):
+    """Pitch track (times, midi). With denoise=True, background noise is removed first:
+    high-pass filter, then only frames clearly louder than the noise floor and confidently voiced are kept.
+    Optional (off by default): lo_midi/hi_midi limit the pitch search to a window (for example the song's range plus a
+    margin), which removes octave errors and far-away blips; despike_runs=N drops isolated blips of up to N frames."""
     import librosa
+    if denoise:
+        y = highpass(y, sr)
     y, _ = librosa.effects.trim(y, top_db=35)
     peak = float(np.max(np.abs(y))) if len(y) else 0.0
     if peak > 0:
         y = y / peak
-    f0, voiced, _ = librosa.pyin(y, fmin=librosa.note_to_hz("C2"), fmax=librosa.note_to_hz("C6"),
-                                 sr=sr, frame_length=2048, hop_length=HOP)
-    midi = np.full(f0.shape, np.nan)
+    lo, hi = (max(36, lo_midi), min(84, hi_midi)) if lo_midi is not None and hi_midi is not None else (36, 84)
+    if hi - lo < 12:                       # a window this narrow is not a singing range: use the full one
+        lo, hi = 36, 84
+    f0, voiced, probs = librosa.pyin(y, fmin=librosa.midi_to_hz(lo), fmax=librosa.midi_to_hz(hi),
+                                     sr=sr, frame_length=2048, hop_length=HOP)
     ok = voiced & ~np.isnan(f0)
+    if denoise:
+        ok &= probs >= MIN_VOICED_PROB
+        gate = voice_gate(frame_rms(y, 2048, HOP))
+        n = min(len(ok), len(gate))
+        ok[:n] &= gate[:n]
+        ok[n:] = False
+    midi = np.full(f0.shape, np.nan)
     midi[ok] = librosa.hz_to_midi(f0[ok])
+    if despike_runs:
+        midi = despike(midi, despike_runs)
     return librosa.times_like(f0, sr=sr, hop_length=HOP), midi
 
 
@@ -79,8 +156,8 @@ def note_segments(midi, min_frames=8, jump=0.8):
     return segs
 
 
-def analyze_recording(y, sr=SR):
-    times, midi = extract_pitch(y, sr)
+def analyze_recording(y, sr=SR, lo_midi=None, hi_midi=None, despike_runs=0):
+    times, midi = extract_pitch(y, sr, True, lo_midi, hi_midi, despike_runs)
     voiced = midi[~np.isnan(midi)]
     if len(voiced) < 10:
         return None

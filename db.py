@@ -66,6 +66,14 @@ def latest_range():
     return next(((r["low_note"], r["high_note"]) for r in reversed(_rows()) if r["low_note"]), None)
 
 
+def set_last_voice_type(kind, voice_type):
+    """Change the voice type of the newest row of this kind (the Voice Classifier result was re-read with another
+    voice-group choice). Does nothing if there is no such row."""
+    row = next((r for r in reversed(_rows()) if r["kind"] == kind), None)
+    if row is not None:
+        row["voice_type"] = voice_type
+
+
 def clear_history():
     init_db()
     st.session_state[_ROWS] = []

@@ -1,3 +1,4 @@
+import hashlib
 import sys
 from pathlib import Path
 _root = str(Path(__file__).parent.parent)
@@ -17,6 +18,7 @@ st.caption("Record or upload your singing. HarmonAIz detects your pitch, stabili
 
 COACH_LOGO = Path(__file__).parent.parent / "assets" / "coach_logo.png"
 AVATAR = str(COACH_LOGO) if COACH_LOGO.exists() else None
+MAX_SECONDS = 60      # longer recordings are cut here: pitch tracking is slow on long files
 QUESTIONS = ["Explain my results", "How can I sing more steadily?",
              "What does my vocal range mean?", "What should I practice next?"]
 VA_SYSTEM = """You are the AI Vocal Coach inside HarmonAIz. The user just ran Voice Analysis and the results are below.
@@ -28,6 +30,35 @@ You are not a doctor: if the user mentions pain, persistent hoarseness or voice 
 
 Voice Analysis results:
 {facts}"""
+
+
+class _Bytes:
+    """Lets au.load_audio read plain bytes (it only needs .getvalue())."""
+    def __init__(self, data):
+        self._data = data
+
+    def getvalue(self):
+        return self._data
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def analyze_bytes(data):
+    """Pitch analysis of one recording, cached on the audio bytes: pressing Analyze again on the same audio is instant.
+    Returns None when too little singing is found. Raises if the file cannot be read (errors are not cached)."""
+    y, sr = au.load_audio(_Bytes(data))
+    truncated = len(y) > MAX_SECONDS * sr
+    if truncated:
+        y = y[:int(MAX_SECONDS * sr)]
+    res = au.analyze_recording(y, sr)
+    if res is not None:
+        res["duration"] = len(y) / sr
+        res["truncated"] = truncated
+    return res
+
+
+@st.cache_data(show_spinner=False)
+def reference_tone(midi):
+    return au.make_tone_wav(midi)
 
 
 def result_facts(r):
@@ -54,34 +85,44 @@ if mode.startswith("Match"):
     names = [au.note_name(m) for m in range(48, 85)]
     ref_name = st.selectbox("Reference note", names, index=names.index("C4"))
     ref_midi = au.name_to_midi(ref_name)
-    st.audio(au.make_tone_wav(ref_midi), format="audio/wav")
+    st.audio(reference_tone(ref_midi), format="audio/wav")
     allow_oct = st.checkbox("Allow singing the note in a different octave", True)
 
 source = audio_source("va", "Sing, then press stop")
-if source is None:
+data = source.getvalue() if source is not None else None
+if source is not None and not data:
+    st.warning("That audio file is empty. Record again or choose another file.")
+# Identifies "this recording + these settings", so a result can be matched to what is on screen
+sig = ((hashlib.md5(data).hexdigest(), ref_midi, allow_oct if ref_midi is not None else None) if data else None)
+
+# Nothing recorded and nothing analyzed yet: wait. (An existing result stays visible if the recording is cleared.)
+if sig is None and not st.session_state.get("va"):
     st.info("Record or upload audio to begin.")
     st.stop()
 
-if st.button("Analyze my singing", type="primary"):
-    with st.spinner("Analyzing your voice…"):
-        try:
-            y, sr = au.load_audio(source)
-            res = au.analyze_recording(y, sr)
-        except Exception as e:
-            res = None
-            st.error(f"Could not read this audio: {e}")
-    if res is None:
-        st.warning("I couldn't detect enough singing. Try again closer to the microphone in a quiet room.")
+if st.button("Analyze my singing", type="primary", disabled=sig is None):
+    previous = st.session_state.get("va")
+    try:
+        with st.spinner("Analyzing your voice…"):
+            res = analyze_bytes(data)
+    except Exception as e:
         st.session_state.pop("va", None)
+        st.error(f"Could not read this audio ({e}). Try a WAV file, or record again.")
     else:
-        res["duration"] = len(y) / sr
-        res["ref_midi"] = ref_midi
-        res["accuracy"], res["bias"] = (au.accuracy_vs_reference(res["midi"], ref_midi, 50, allow_oct)
-                                        if ref_midi is not None else (None, None))
-        st.session_state["va"] = res
-        db.add_session("Voice Analysis", res["duration"], res["accuracy"], res["stability_label"],
-                       au.note_name(res["low"]), au.note_name(res["high"]))
-        st.session_state["va_chat"] = []          # a new result starts a fresh conversation
+        if res is None:
+            st.session_state.pop("va", None)
+            st.warning("I couldn't detect enough singing. Try again closer to the microphone in a quiet room.")
+        else:
+            res["ref_midi"] = ref_midi
+            res["accuracy"], res["bias"] = (au.accuracy_vs_reference(res["midi"], ref_midi, 50, allow_oct)
+                                            if ref_midi is not None else (None, None))
+            res["sig"] = sig
+            st.session_state["va"] = res
+            # key=: analyzing the same recording with the same settings twice saves one history row, not two
+            db.add_session("Voice Analysis", res["duration"], res["accuracy"], res["stability_label"],
+                           au.note_name(res["low"]), au.note_name(res["high"]), key=str(sig))
+            if not previous or previous.get("sig") != sig:
+                st.session_state["va_chat"] = []      # a new result starts a fresh conversation
 
 res = st.session_state.get("va")
 if res:
@@ -89,6 +130,11 @@ if res:
 
     # ---------- Results ----------
     st.subheader("Your results")
+    if sig is not None and res.get("sig") != sig:
+        st.warning("You changed the recording or the settings since this analysis. "
+                   "Press **Analyze my singing** to update the results.")
+    if res.get("truncated"):
+        st.caption(f"Only the first {MAX_SECONDS} seconds of this recording were analyzed.")
     c1, c2, c3 = st.columns(3)
     c1.metric("Pitch accuracy", f"{res['accuracy']:.0f}%" if res["accuracy"] is not None else "N/A")
     c2.metric("Pitch stability", res["stability_label"])

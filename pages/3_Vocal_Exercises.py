@@ -19,7 +19,10 @@ setup("Vocal Exercises")
 db.init_db()
 
 EX = ["Vocal Warm-ups", "Pitch Matching", "Vocal Scales", "Sustained Notes", "High-Note Practice", "Low-Note Practice"]
+LEVELS = ["Beginner", "Intermediate", "Advanced"]
 TOL = {"Beginner": 75, "Intermediate": 50, "Advanced": 30}
+DEFAULT_NOTE = {"High-Note Practice": "A4", "Low-Note Practice": "C3"}   # everything else starts on C4
+MIN_VOICED_PCT = 1      # a live run with less singing than this is treated as "nothing heard" (mic off / silent)
 COACH_LOGO = Path(__file__).parent.parent / "assets" / "coach_logo.png"
 AVATAR = str(COACH_LOGO) if COACH_LOGO.exists() else None
 EX_SYSTEM = """You are the AI Vocal Coach inside HarmonAIz. The user is on the Vocal Exercises page. Below are the exercise they
@@ -36,11 +39,19 @@ Q_START = ["How do I do this exercise?", "How should I breathe while singing?", 
 Q_WARMUP = ["How do I do a lip trill?", "Why do I need to warm up?", "How long should I warm up?", "What should I avoid when warming up?"]
 
 choice = st.selectbox("Exercise", EX)
-level = st.select_slider("Difficulty", ["Beginner", "Intermediate", "Advanced"])
+# Kept on screen (disabled) for warm-ups instead of hidden: Streamlit forgets a widget that is not drawn, which would reset it.
+level = st.select_slider("Difficulty", LEVELS, value="Beginner", key="ex_level",
+                         disabled=(choice == "Vocal Warm-ups"),
+                         help="Sets how close to the note you must be: Beginner ±75 cents, Intermediate ±50, Advanced ±30. "
+                              "Beginner also uses easier notes and shorter holds. Not used for warm-ups.")
 
 
 def stability_label(c):
     return "n/a" if c is None else "Excellent" if c < 25 else "Good" if c < 45 else "Fair" if c < 70 else "Needs practice"
+
+
+def pct(v):
+    return "n/a" if v is None else f"{v:.0f}%"
 
 
 def log_practice(kind, key):
@@ -62,6 +73,21 @@ def cents_text(v):
     return "n/a" if v is None else f"{v:+.0f} cents"
 
 
+@st.cache_data(show_spinner=False)
+def tone_wav(midi, seconds=3.0):
+    """Reference tone, built once per note instead of on every rerun."""
+    return au.make_tone_wav(midi, seconds)
+
+
+def pick_note(label, names, default="C4"):
+    """Note dropdown that keeps your note when the list changes (e.g. when you change the difficulty)."""
+    prev = st.session_state.get("ex_target_name")
+    fallback = names.index(default) if default in names else 0
+    name = st.selectbox(label, names, index=names.index(prev) if prev in names else fallback)
+    st.session_state["ex_target_name"] = name
+    return au.name_to_midi(name)
+
+
 # ---------- Coach context ----------
 def exercise_facts(notes=None, allow_oct=None, live=None, lab=None, fb=None):
     lines = [f"- Exercise: {choice} ({level}, tolerance ±{TOL[level]} cents)"]
@@ -74,14 +100,14 @@ def exercise_facts(notes=None, allow_oct=None, live=None, lab=None, fb=None):
         lines.append(f"- Voice type estimate from the Voice Classifier: {vc['type']}")
     if live:
         stab = live.get("stability")
-        lines.append(f"- Latest live run: accuracy {live['accuracy']:.0f}%, stability {lab}"
+        lines.append(f"- Latest live run: accuracy {pct(live.get('accuracy'))}, stability {lab}"
                      + (f" (about {stab:.0f} cents of wobble)" if stab is not None else "")
-                     + f", singing detected {live['voicedPct']:.0f}% of the time, overall tendency {cents_text(live.get('bias'))}")
-        per = [f"{n['note']}: {n['onPitch']}% on pitch, average {cents_text(n.get('avgCents'))}" for n in live["notes"]]
+                     + f", singing detected {live.get('voicedPct', 0):.0f}% of the time, overall tendency {cents_text(live.get('bias'))}")
+        per = [f"{n['note']}: {n['onPitch']}% on pitch, average {cents_text(n.get('avgCents'))}" for n in live.get("notes", [])]
         if per:
             lines.append("- Per note: " + "; ".join(per))
     if fb:
-        lines.append(f"- Latest recorded check: accuracy {fb['accuracy']:.0f}%, stability {fb['stability_label']}"
+        lines.append(f"- Latest recorded check: accuracy {pct(fb.get('accuracy'))}, stability {fb['stability_label']}"
                      f" (about {fb['stability_cents']:.0f} cents of wobble), overall tendency {cents_text(fb.get('bias'))}")
     if not live and not fb:
         lines.append("- No result yet for this exercise.")
@@ -163,14 +189,14 @@ if choice == "Vocal Warm-ups":
                 "4. Soft 'siren' on 'ng' from low to high and back – 1 min\n"
                 "5. Easy 5-note scale on 'ah' – 1 min")
     log_practice("Vocal Warm-up", "wu")
-    coach_card(f"- Exercise: Vocal Warm-ups (a 5-minute routine: relaxed breathing, humming, lip trills, 'ng' siren, easy 5-note scale)\n"
+    coach_card("- Exercise: Vocal Warm-ups (a 5-minute routine: relaxed breathing, humming, lip trills, 'ng' siren, easy 5-note scale)\n"
                "- No pitch result: warm-ups are not scored.", ("warmup",), Q_WARMUP)
     st.stop()
 
 # ---------- Build the exercise ----------
 if choice == "Vocal Scales":
     names = [au.note_name(m) for m in range(48, 73)]
-    target = au.name_to_midi(st.selectbox("Starting note", names, index=names.index("C4")))
+    target = pick_note("Starting note", names)
     steps, syl = [0, 2, 4, 5, 7, 5, 4, 2, 0], ["Do", "Re", "Mi", "Fa", "Sol", "Fa", "Mi", "Re", "Do"]
     notes = seq([(target + s, 1.4, f"{t}  ({au.note_name(target + s)})") for s, t in zip(steps, syl)], gap=0.2)
 else:
@@ -181,7 +207,7 @@ else:
     else:
         pool = list(range(40, 60))
     names = [au.note_name(m) for m in pool]
-    target = au.name_to_midi(st.selectbox("Target note", names))
+    target = pick_note("Target note", names, DEFAULT_NOTE.get(choice, "C4"))
     tn = au.note_name(target)
     if choice == "Pitch Matching":
         notes = seq([(target, 3.0, f"Sing {tn} on 'ah'")] * 3, gap=1.5)
@@ -199,59 +225,75 @@ digest = hashlib.md5(json.dumps(base, sort_keys=True).encode()).hexdigest()[:10]
 cfg = {**base, "id": digest}
 
 st.caption("Press play and allow the microphone. Follow the bars; the circle is your voice. "
-           "Pop-ups tell you to go higher or lower in real time.")
+           "Pop-ups tell you to go higher or lower in real time. Changing the exercise, note, difficulty or octave setting "
+           "restarts the trainer.")
 res = pitch_trainer(cfg, key=f"trainer_{digest}")
 
 # ---------- Results ----------
 lab = None
+live = None            # a live run that actually heard singing (this is what the coach and My Progress use)
 if res:
-    lab = stability_label(res.get("stability"))
-    st.subheader("Your results")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Pitch accuracy", f"{res['accuracy']:.0f}%")
-    c2.metric("Pitch stability", lab)
-    c3.metric("Time singing", f"{res['voicedPct']:.0f}%")
-    df = pd.DataFrame([{"Note": n["note"], "On pitch": f"{n['onPitch']}%", "Singing detected": f"{n['voiced']}%",
-                        "Average error": "—" if n["avgCents"] is None else f"{n['avgCents']:+d} cents"} for n in res["notes"]])
-    st.dataframe(df, use_container_width=True, hide_index=True)
-    st.write(au.feedback({"accuracy": res["accuracy"], "bias": res["bias"], "stability_label": lab}))
-    db.add_session(f"Vocal Exercises: {choice}", res.get("duration", 0), res["accuracy"], None if lab == "n/a" else lab,
-                   key=res["id"])     # key: the live result stays on screen across reruns, save it once
+    if res.get("voicedPct", 0) < MIN_VOICED_PCT:
+        # Ended early, or the mic heard nothing: don't show 0% as a real score and don't log it.
+        st.warning("I didn't hear any singing in that run, so it wasn't scored or saved. Check that the microphone is "
+                   "allowed and the level bar moves when you sing, then press play (or Restart) and try again.")
+    else:
+        live = res
+        lab = stability_label(res.get("stability"))
+        st.subheader("Your results")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Pitch accuracy", pct(res.get("accuracy")))
+        c2.metric("Pitch stability", lab)
+        c3.metric("Time singing", pct(res.get("voicedPct")))
+        df = pd.DataFrame([{"Note": n["note"], "On pitch": f"{n['onPitch']}%", "Singing detected": f"{n['voiced']}%",
+                            "Average error": "—" if n.get("avgCents") is None else f"{round(n['avgCents']):+d} cents"}
+                           for n in res.get("notes", [])])
+        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.write(au.feedback({"accuracy": res.get("accuracy"), "bias": res.get("bias"), "stability_label": lab}))
+        db.add_session(f"Vocal Exercises: {choice}", res.get("duration", 0), res.get("accuracy"),
+                       None if lab == "n/a" else lab, key=res["id"])     # key: the live result stays on screen across reruns, save it once
 
 # ---------- Fallback: record first, then check ----------
 # The checked result is kept in session state, so it stays on screen while you chat with the coach.
 fb = None
 if choice != "Vocal Scales":
     with st.expander("Live mode not working? Record first, then check"):
-        st.audio(au.make_tone_wav(target, 3.0), format="audio/wav")
+        st.audio(tone_wav(target, 3.0), format="audio/wav")
         source = audio_source("ex", "Sing the note")
-        if source is not None and st.button("Check my pitch", type="primary"):
+        if source is None:
+            st.caption("Record or upload audio to enable the check.")
+        if st.button("Check my pitch", type="primary", disabled=source is None):
             try:
                 y, sr = au.load_audio(source)
                 r2 = au.analyze_recording(y, sr)
             except Exception as e:
                 r2 = None
                 st.error(f"Could not read this audio: {e}")
+            else:
+                if r2 is None:
+                    st.warning("Not enough singing detected. Try again closer to the microphone in a quiet room.")
             if r2 is None:
-                st.warning("Not enough singing detected. Try again closer to the microphone in a quiet room.")
                 st.session_state.pop("ex_fb", None)
             else:
                 r2["accuracy"], r2["bias"] = au.accuracy_vs_reference(r2["midi"], target, TOL[level], allow_oct)
-                st.session_state["ex_fb"] = {"choice": choice, "target": target, "n": st.session_state.get("ex_fb_n", 0) + 1, "res": r2}
-                st.session_state["ex_fb_n"] = st.session_state["ex_fb"]["n"]
+                n = st.session_state.get("ex_fb_n", 0) + 1
+                st.session_state["ex_fb_n"] = n
+                st.session_state["ex_fb"] = {"choice": choice, "target": target, "n": n, "res": r2}
                 db.add_session(f"Vocal Exercises: {choice} (recorded)", len(y) / sr, r2["accuracy"], r2["stability_label"],
                                au.note_name(r2["low"]), au.note_name(r2["high"]))
         saved = st.session_state.get("ex_fb")
         if saved and saved["choice"] == choice and saved["target"] == target:
-            fb = saved["res"]
+            fb = dict(saved["res"])
+            # Re-score with the CURRENT difficulty and octave setting, so the numbers never go stale after you change them.
+            fb["accuracy"], fb["bias"] = au.accuracy_vs_reference(fb["midi"], target, TOL[level], allow_oct)
             m1, m2 = st.columns(2)
-            m1.metric("Pitch accuracy", f"{fb['accuracy']:.0f}%")
+            m1.metric("Pitch accuracy", pct(fb["accuracy"]))
             m2.metric("Pitch stability", fb["stability_label"])
             st.write(au.feedback(fb))
             st.pyplot(au.plot_pitch(fb["times"], fb["midi"], target))
 
 # ---------- Ask the AI Coach about this exercise ----------
-has_result = bool(res or fb)
-coach_card(exercise_facts(notes, allow_oct, res, lab, fb),
-           (choice, res["id"] if res else None, st.session_state.get("ex_fb", {}).get("n") if fb else None),
+has_result = bool(live or fb)
+coach_card(exercise_facts(notes, allow_oct, live, lab, fb),
+           (choice, live["id"] if live else None, st.session_state.get("ex_fb", {}).get("n") if fb else None),
            Q_RESULT if has_result else Q_START)

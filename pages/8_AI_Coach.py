@@ -104,8 +104,10 @@ if prompt:
         msgs = msgs[1:]
     reply = None
     with st.chat_message("assistant"):
+        ph = st.empty()
+        ph.caption("Thinking…")
         try:
-            reply = st.write_stream(stream_reply(msgs))
+            reply = st.write_stream(ai.with_placeholder(stream_reply(msgs), ph))
         except Exception as e:
             if ai.is_auth_error(e):
                 st.error("The key was rejected. Check it and try again.")

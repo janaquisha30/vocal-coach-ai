@@ -23,6 +23,7 @@ db.init_db()
 # how close (in cents, 100 = one semitone) you must be to the note: songs move fast, so this is more forgiving than exercises
 TOL = {"Beginner": 100, "Intermediate": 70, "Advanced": 45}
 LEAD = 3.0
+MAX_SECONDS = 180     # a recorded song is cut here: pitch tracking is slow on long files
 
 
 COACH_LOGO = Path(__file__).parent.parent / "assets" / "coach_logo.png"
@@ -47,6 +48,17 @@ Q_START = ["How should I practice this song?", "How do I pick the right key shif
 def preview(notes, lead):
     """The synthesized melody, computed once per song / key shift instead of on every rerun."""
     return songs.preview_wav(notes, lead)
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def read_tracks(data):
+    """Melody candidates of a MIDI file, parsed once per file instead of on every rerun (errors are not cached)."""
+    return songs.midi_tracks(data)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def build_midi_cached(data, idx, start_s, length_s, shift, lead, lrc_text, offset):
+    return songs.build_midi(data, idx, start_s, length_s, shift, lead, lrc_text, offset)
 
 
 def stability_label(c):
@@ -83,7 +95,7 @@ else:
         st.stop()
     data = up.getvalue()
     try:
-        tracks = songs.midi_tracks(data)
+        tracks = read_tracks(data)
     except Exception as e:
         st.error(f"Could not read this MIDI file: {e}")
         st.stop()
@@ -101,10 +113,14 @@ else:
 
     lrc, offset = "", 0.0
     with st.expander("Add synced lyrics (from LRCLIB, free)", expanded=True):
+        fid = f"{up.name}-{up.size}"
+        if st.session_state.get("sp_lrc_fid") != fid:     # a different file: lyrics found for the old one do not apply
+            st.session_state["sp_lrc_fid"] = fid
+            st.session_state["sp_lrc"] = []
         q1, q2 = st.columns(2)
-        t_in = q1.text_input("Song title", value=title, key="sp_lrc_title")
-        a_in = q2.text_input("Artist (optional)", key="sp_lrc_artist")
-        if st.button("Find lyrics", key="sp_lrc_find"):
+        t_in = q1.text_input("Song title", value=title, key=f"sp_lrc_title_{fid}")
+        a_in = q2.text_input("Artist (optional)", key=f"sp_lrc_artist_{fid}")
+        if st.button("Find lyrics", key="sp_lrc_find", disabled=not t_in.strip()):
             try:
                 with st.spinner("Searching LRCLIB…"):
                     st.session_state["sp_lrc"] = songs.lrclib_search(t_in, a_in)
@@ -115,13 +131,18 @@ else:
                 st.error(f"Could not reach LRCLIB: {e}")
         found = st.session_state.get("sp_lrc") or []
         if found:
-            k = st.selectbox("Lyrics version", range(len(found)), format_func=lambda i: found[i]["label"], key="sp_lrc_pick")
+            k = st.selectbox("Lyrics version", range(len(found)), format_func=lambda i: found[i]["label"],
+                             key=f"sp_lrc_pick_{fid}_{len(found)}")
             lrc = found[k]["synced"]
             offset = st.slider("Lyrics timing offset (seconds)", -10.0, 10.0, 0.0, 0.5,
                                help="If the lyrics come too early or too late compared to the notes, shift them here.")
         else:
             st.caption("Without lyrics you'll still get the notes, labelled with note names.")
-    built = songs.build_midi(data, tracks[pick]["idx"], start_s, length_s, shift, LEAD, lrc, offset)
+    try:
+        built = build_midi_cached(data, tracks[pick]["idx"], start_s, length_s, shift, LEAD, lrc, offset)
+    except Exception as e:
+        st.error(f"Could not build the melody from this MIDI file: {e}")
+        st.stop()
 
 notes = built["notes"]
 if not notes:
@@ -142,7 +163,8 @@ st.caption("Press play and allow the microphone. Follow the bars; the circle is 
            + ("The pitch guide is on, so **keep your headphones on**: through speakers the mic hears the guide instead of you. "
               if guide_on else
               "The pitch guide is off, so the circle only moves when you sing. Tick the headphones box above for a guide tone. ")
-           + "Use the 0.5x / 0.75x speed to practice slowly.")
+           + "Use the 0.5x / 0.75x speed to practice slowly. "
+           "Changing the difficulty, key shift or any setting above starts a fresh run (your earlier results stay in My Progress).")
 res = pitch_trainer({**base, "id": digest}, key=f"trainer_{digest}")
 
 # ---------- Results ----------
@@ -194,33 +216,54 @@ with st.expander("Prefer to record the whole song? (also checks your lyrics)"):
 
     st.audio(preview(notes, LEAD), format="audio/wav")
     source = audio_source("sp", "Sing the song")
-    if source is not None and st.button("Analyze my performance", type="primary", key="sp_rec_analyze"):
+    src_bytes = source.getvalue() if source is not None else None
+    if source is not None and not src_bytes:
+        st.warning("That audio file is empty. Record again or choose another file.")
+    if source is None:
+        st.caption("Record or upload your singing, then press Analyze.")
+    if st.button("Analyze my performance", type="primary", key="sp_rec_analyze", disabled=not src_bytes):
         try:
             y, sr = au.load_audio(source)
-            rec = au.analyze_recording(y, sr)
+            truncated = len(y) > MAX_SECONDS * sr
+            if truncated:
+                y = y[:int(MAX_SECONDS * sr)]
+            ms = [n["midi"] for n in notes]       # only look for pitches near the song's range, and drop short blips
+            rec = au.analyze_recording(y, sr, lo_midi=min(ms) - 14, hi_midi=max(ms) + 14, despike_runs=3)
         except Exception as e:
-            rec = None
-            st.error(f"Could not read this audio: {e}")
-        if rec is None:
-            st.warning("Not enough singing detected. Try again.")
-        else:
-            rec["duration"] = len(y) / sr
-            rec["accuracy"] = au.in_key_score(rec["midi"], [n["midi"] for n in notes])
-            rec["song"] = title
-            rec["n"] = st.session_state.get("sp_n", 0) + 1
-            st.session_state["sp_n"] = rec["n"]
-            st.session_state["sp"] = rec
-            db.add_session(f"Song Practice: {title} (recorded)", rec["duration"], rec["accuracy"], rec["stability_label"],
-                           au.note_name(rec["low"]), au.note_name(rec["high"]))
+            st.session_state.pop("sp", None)
             st.session_state.pop("sp_lyrics", None)
-            if lyr_on:
-                with st.spinner("Checking your lyrics…"):
-                    try:
-                        heard = lu.transcribe(source, lyr_size)
-                        st.session_state["sp_lyrics"] = {"song": title, "heard": heard, "cmp": lu.compare(plain, heard["text"])}
-                    except Exception as e:
-                        st.error(f"Lyric check failed: {e}")
+            st.error(f"Could not read this audio ({e}). Try a WAV file, or record again.")
+        else:
+            if rec is None:
+                st.session_state.pop("sp", None)
+                st.session_state.pop("sp_lyrics", None)
+                st.warning("Not enough singing detected. Try again closer to the microphone in a quiet room.")
+            else:
+                rec["duration"] = len(y) / sr
+                rec["truncated"] = truncated
+                rec["accuracy"] = au.in_key_score(rec["midi"], [n["midi"] for n in notes])
+                rec["song"] = title
+                rec["n"] = st.session_state.get("sp_n", 0) + 1
+                st.session_state["sp_n"] = rec["n"]
+                st.session_state["sp"] = rec
+                db.add_session(f"Song Practice: {title} (recorded)", rec["duration"], rec["accuracy"], rec["stability_label"],
+                               au.note_name(rec["low"]), au.note_name(rec["high"]))
+                st.session_state.pop("sp_lyrics", None)
+                if lyr_on:
+                    with st.spinner("Checking your lyrics…"):
+                        try:
+                            heard = lu.transcribe(source, lyr_size)
+                            st.session_state["sp_lyrics"] = {"song": title, "heard": heard, "cmp": lu.compare(plain, heard["text"])}
+                        except Exception as e:
+                            st.error(f"Lyric check failed: {e}")
 
+    # The score is recomputed against the melody on screen, so changing the key shift or track after recording
+    # updates it without a new analysis (the pitch track itself does not change).
+    rec = st.session_state.get("sp")
+    if rec and rec.get("song") == title:
+        fresh = au.in_key_score(rec["midi"], [n["midi"] for n in notes])
+        if fresh is not None:
+            rec["accuracy"] = fresh
     rec = st.session_state.get("sp")
     if rec and rec.get("song") == title:
         lyr = st.session_state.get("sp_lyrics")
@@ -233,7 +276,10 @@ with st.expander("Prefer to record the whole song? (also checks your lyrics)"):
         if lyr:
             la = lyr["cmp"]["accuracy"]
             cols[3].metric("Lyric accuracy", f"{la:.0f}%" if la is not None else "N/A")
-        st.caption("In-key score = % of your singing close to any note used in this melody.")
+        if rec.get("truncated"):
+            st.caption(f"Only the first {MAX_SECONDS} seconds of this recording were analyzed.")
+        st.caption("In-key score = % of your singing within ±50 cents of any note used in this melody. "
+                   "The Difficulty setting applies to live practice only.")
         if lyr:
             st.markdown("#### Lyric check")
             st.markdown(lu.render_html(lyr["cmp"]["lines"]), unsafe_allow_html=True)
@@ -251,11 +297,12 @@ def cents_text(v):
 
 
 def song_facts(live, live_lab, line_rows, rec, lyr):
+    guide_now = bool(live.get("guide", guide_on)) if live else guide_on     # the switch inside the player can differ from the box above
     ms = [n["midi"] for n in notes]
     lines = [f"- Song: {title} ({'built-in library' if source_kind == 'Song library' else 'uploaded MIDI'})",
              f"- Melody range (after key shift {shift:+d}): {au.note_name(min(ms))} to {au.note_name(max(ms))}",
              f"- Difficulty: {level} (tolerance ±{TOL[level]} cents), octave: {'any' if allow_oct else 'exact'}",
-             f"- Pitch guide tone: {'on (user says they wear headphones)' if guide_on else 'off'}"]
+             f"- Pitch guide tone: {'on (user says they wear headphones)' if guide_now else 'off'}"]
     vc, va = st.session_state.get("vc"), st.session_state.get("va")
     if isinstance(vc, dict) and "type" in vc:
         lines.append(f"- Voice type estimate: {vc['type']}, range {au.note_name(vc['low'])} to {au.note_name(vc['high'])}")

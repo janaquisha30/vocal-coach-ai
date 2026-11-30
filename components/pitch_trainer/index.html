@@ -76,24 +76,26 @@ const std=a=>{const m=mean(a);return Math.sqrt(mean(a.map(v=>(v-m)*(v-m))))};
 function send(type,extra){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type},extra||{}),"*")}
 function setHeight(){send("streamlit:setFrameHeight",{height:$("app").offsetHeight+10})}
 
-let cfg=null,cfgKey="",S=null,ac=null,an=null,buf=null,gOsc=null,gGain=null,level=0,speed=1;
+let cfg=null,cfgKey="",S=null,ac=null,micStream=null,an=null,buf=null,gOsc=null,gGain=null,level=0,speed=1;
 
 /* ---- YIN pitch detection (fast, low latency) ---- */
-function yin(x,sr){
-  const N=x.length,W=2048,maxTau=Math.min(Math.floor(sr/70),N-W-1),minTau=Math.max(2,Math.floor(sr/1100)),o=N-W-maxTau;
+function yin(x,sr,o2){
+  o2=o2||{};
+  const fLo=o2.fmin||70,fHi=o2.fmax||1100,N=x.length,W=2048,maxTau=Math.min(Math.floor(sr/fLo),N-W-1),minTau=Math.max(2,Math.floor(sr/fHi)),o=N-W-maxTau;
   let e=0;for(let j=N-W;j<N;j++)e+=x[j]*x[j];
-  level=Math.sqrt(e/W);if(level<0.008)return null;
+  level=Math.sqrt(e/W);if(level<(o2.gate||0.008))return null;
   const d=new Float32Array(maxTau+1);
   for(let tau=1;tau<=maxTau;tau++){let s=0;for(let j=0;j<W;j++){const df=x[o+j]-x[o+j+tau];s+=df*df}d[tau]=s}
   const cm=new Float32Array(maxTau+1);cm[0]=1;let run=0;
   for(let tau=1;tau<=maxTau;tau++){run+=d[tau];cm[tau]=d[tau]*tau/(run||1)}
   let tau=-1;
   for(let t=minTau;t<=maxTau;t++){if(cm[t]<0.15){while(t+1<=maxTau&&cm[t+1]<cm[t])t++;tau=t;break}}
-  if(tau<0){let mi=minTau;for(let t=minTau;t<=maxTau;t++)if(cm[t]<cm[mi])mi=t;if(cm[mi]<0.3)tau=mi}
+  if(tau<0){let mi=minTau;for(let t=minTau;t<=maxTau;t++)if(cm[t]<cm[mi])mi=t;if(cm[mi]<(o2.maxCmnd||0.3))tau=mi}
   if(tau<0)return null;
+  const clarity=1-cm[tau];
   let b=tau;if(tau>1&&tau<maxTau){const a=cm[tau-1],c=cm[tau+1],m=cm[tau],den=a-2*m+c;if(den!==0)b=tau+(a-c)/(2*den)}
-  const f=sr/b;if(f<70||f>1200)return null;
-  return {f,midi:69+12*Math.log2(f/440)};
+  const f=sr/b;if(f<fLo||f>fHi*1.09)return null;
+  return {f,midi:69+12*Math.log2(f/440),clarity};
 }
 if(typeof module!=="undefined")module.exports={yin};
 
@@ -101,8 +103,14 @@ async function initAudio(){
   if(ac){if(ac.state==="suspended")await ac.resume();return true}
   try{
     const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:true}});
+    micStream=stream;
     ac=new (window.AudioContext||window.webkitAudioContext)();
-    const src=ac.createMediaStreamSource(stream);an=ac.createAnalyser();an.fftSize=4096;src.connect(an);buf=new Float32Array(an.fftSize);
+    const src=ac.createMediaStreamSource(stream);an=ac.createAnalyser();an.fftSize=4096;buf=new Float32Array(an.fftSize);
+    /* clean the microphone before analysing it: two high-pass stages (24 dB/oct) at 70 Hz remove rumble, mains hum and the
+       thump of a breath on the mic; a low-pass at 2.5 kHz removes hiss and breath noise (sung pitches are below ~1.2 kHz) */
+    const hp1=ac.createBiquadFilter(),hp2=ac.createBiquadFilter(),lp=ac.createBiquadFilter();
+    hp1.type=hp2.type="highpass";hp1.frequency.value=hp2.frequency.value=70;lp.type="lowpass";lp.frequency.value=2500;
+    src.connect(hp1);hp1.connect(hp2);hp2.connect(lp);lp.connect(an);
     gGain=ac.createGain();gGain.gain.value=0;gGain.connect(ac.destination);gOsc=ac.createOscillator();gOsc.type="sine";gOsc.connect(gGain);gOsc.start();
     if(ac.state==="suspended")await ac.resume();
     $("err").style.display="none";return true;
@@ -118,7 +126,7 @@ function reset(){
   const last=cfg.notes[cfg.notes.length-1];
   S={t:0,wall:0,running:false,finished:false,lo,hi,total:last.start+last.dur+0.8,frames:0,hits:0,acc:0,
      per:cfg.notes.map(()=>({n:0,hits:0,voiced:0,devs:[]})),hist:[],med:[],userMidi:null,disp:null,cents:null,
-     lastVoiced:-9,cand:null,candAt:0,msg:null,bars:[],barAcc:0};
+     lastVoiced:-9,pc:[],voiceLvl:0,floor:0,leadLv:[],fmin:Math.max(70,hz(Math.min(...ms)-14)),fmax:Math.min(1100,hz(Math.max(...ms)+14)),cand:null,candAt:0,msg:null,bars:[],barAcc:0};
   $("title").textContent=cfg.title;setIcon();$("prog").style.width="0";
   if(gGain)gGain.gain.value=0;
 }
@@ -127,13 +135,44 @@ function setIcon(){$("ico").innerHTML=S&&S.running?'<path d="M7 5h4v14H7zM13 5h4
 function activeIdx(t){if(t==null)t=S.t;for(let i=0;i<cfg.notes.length;i++){const n=cfg.notes[i];if(t>=n.start&&t<n.start+n.dur)return i}return -1}
 function upcomingIdx(t){if(t==null)t=S.t;for(let i=0;i<cfg.notes.length;i++)if(cfg.notes[i].start>t)return i;return cfg.notes.length-1}
 
+/* ---- turning raw YIN readings into a steady pitch, ignoring noise ----
+   gateAbs/floorMul: the room's noise level is measured during the count-in; quieter frames are ignored.
+   onsetRel/holdRel: relative to how loud you have been singing lately. Starting to "hear" a voice needs a louder sound
+     than keeping hold of one, so breath, buzz and fry between notes cannot start a pitch, but soft note endings are kept.
+   fallback: YIN's weaker "best guess" must be this clean (lower = stricter).
+   A pitch close to the current one (<= step semitones) is accepted at once (vibrato, slides). A bigger jump, or the first
+   pitch after silence, must be seen in consecutive frames that agree (2 for a normal jump, 3 for a leap of 7+ semitones
+   or a first note), so a single stray frame never reaches the screen or the score. */
+const DET={gateAbs:0.008,floorMul:2.5,onsetRel:0.15,holdRel:0.06,decay:0.99,fallback:0.22,step:1.2,agree:0.8};
+function accept(m){S.med.push(m);if(S.med.length>3)S.med.shift();S.userMidi=median(S.med);S.lastVoiced=S.t;S.voiceLvl=Math.max(S.voiceLvl,level);S.pc=[]}
+function track(r){
+  let ok=false;
+  if(r){
+    const m=r.midi,d=S.userMidi==null?99:Math.abs(m-S.userMidi);
+    if(d<=DET.step){accept(m);ok=true}
+    else{
+      const pc=S.pc;if(pc.length&&Math.abs(m-pc[pc.length-1])>DET.agree)pc.length=0;
+      pc.push(m);
+      const need=S.userMidi==null||d>=7?3:2;
+      if(pc.length>=need){S.med=pc.slice(-3);S.userMidi=median(S.med);S.lastVoiced=S.t;S.voiceLvl=Math.max(S.voiceLvl,level);S.pc=[];ok=true}
+    }
+  }else S.pc=[];
+  if(!ok&&S.t-S.lastVoiced>0.2){S.userMidi=null;S.med=[]}
+}
 function sample(){
   an.getFloatTimeDomainData(buf);
-  const r=yin(buf,ac.sampleRate);
-  if(r){S.med.push(r.midi);if(S.med.length>5)S.med.shift();S.userMidi=median(S.med);S.lastVoiced=S.t}
-  else if(S.t-S.lastVoiced>0.2){S.userMidi=null;S.med=[]}
+  S.voiceLvl*=DET.decay;
+  if(S.t<cfg.lead){
+    /* count-in: stay silent and just measure the room's noise (median level), nothing is shown or scored */
+    let e=0;for(let j=0;j<buf.length;j++)e+=buf[j]*buf[j];level=Math.sqrt(e/buf.length);
+    S.leadLv.push(level);S.floor=median(S.leadLv);S.userMidi=null;S.med=[];S.pc=[];
+  }else{
+    const base=Math.max(DET.gateAbs,DET.floorMul*S.floor);
+    const gate=Math.max(base,(S.userMidi==null?DET.onsetRel:DET.holdRel)*S.voiceLvl);
+    track(yin(buf,ac.sampleRate,{gate,fmin:S.fmin,fmax:S.fmax,maxCmnd:DET.fallback}));
+  }
   /* mic + browser delay and human reaction time: compare what you sing now with the note from a moment ago */
-  const tq=Math.max(0,S.t-(cfg.latency||0));
+  const tq=Math.max(0,S.t-(cfg.latency||0)*speed);
   const ai=activeIdx(tq),ref=cfg.notes[ai>=0?ai:upcomingIdx(tq)],tol=cfg.tolerance;
   let dev=null;
   if(S.userMidi!=null){dev=S.userMidi-ref.midi;if(cfg.allowOctave)dev=(((dev+6)%12)+12)%12-6}
@@ -167,7 +206,7 @@ function finish(){
   const stds=S.per.filter(p=>p.devs.length>=5).map(p=>std(p.devs));
   const nv=S.per.reduce((a,p)=>a+p.voiced,0);
   send("streamlit:setComponentValue",{dataType:"json",value:{id:cfg.id+"-"+Date.now(),exercise:cfg.title,accuracy:S.frames?100*S.hits/S.frames:0,
-    bias:all.length?median(all):0,stability:stds.length?mean(stds):null,voicedPct:S.frames?100*nv/S.frames:0,notes:per,duration:S.wall,tolerance:cfg.tolerance}});
+    bias:all.length?median(all):0,stability:stds.length?mean(stds):null,voicedPct:S.frames?100*nv/S.frames:0,notes:per,duration:S.wall,tolerance:cfg.tolerance,guide:$("guide").checked}});
 }
 
 /* ---- drawing ---- */
@@ -301,9 +340,9 @@ $("play").onclick=async()=>{
   S.running=!S.running;setIcon();setHeight();
 };
 $("rst").onclick=()=>{if(cfg){reset()}};
-$("end").onclick=()=>{if(cfg&&!S.finished){if(S.frames>0||S.t>cfg.lead)finish();else reset()}};
+$("end").onclick=()=>{if(cfg&&!S.finished){if(S.frames>0)finish();else reset()}};
 $("spd").onchange=e=>{speed=parseFloat(e.target.value)};
-window.addEventListener("pagehide",()=>{if(ac)ac.close()});
+window.addEventListener("pagehide",()=>{if(micStream)micStream.getTracks().forEach(t=>t.stop());if(ac)ac.close()});
 new ResizeObserver(()=>{fit();setHeight()}).observe($("app"));
 
 function onRender(args){

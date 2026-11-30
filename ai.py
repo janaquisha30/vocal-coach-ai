@@ -21,7 +21,7 @@ import streamlit as st
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 HF_URL = "https://router.huggingface.co/v1/chat/completions"
-GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]  # first is preferred, second is the fallback
+GROQ_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]  # first is preferred (fast), second is the fallback (smarter, slower)
 HF_DEFAULT = "Qwen/Qwen2.5-7B-Instruct"
 HF_FALLBACKS = ["meta-llama/Llama-3.1-8B-Instruct", "Qwen/Qwen2.5-72B-Instruct", "openai/gpt-oss-20b", "Qwen/Qwen3-8B"]
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
@@ -108,6 +108,12 @@ def _iter_models(key):
             yield m
 
 
+@st.cache_resource
+def _session():
+    """One shared HTTP session: the HTTPS connection is kept alive, so only the first message pays the TLS handshake."""
+    return requests.Session()
+
+
 def _post(key, model, system, messages, max_tokens, stream):
     url = HF_URL if _provider(key) == "hf" else GROQ_URL
     body = {"model": model, "max_tokens": max_tokens, "temperature": 0.6, "stream": stream,
@@ -116,7 +122,7 @@ def _post(key, model, system, messages, max_tokens, stream):
         # gpt-oss "thinks" first and the thinking counts toward max_tokens: keep it short and leave room for the answer
         body["reasoning_effort"] = "low"
         body["max_tokens"] = max_tokens + 400
-    r = requests.post(url, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=TIMEOUT, stream=stream)
+    r = _session().post(url, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=(5, TIMEOUT), stream=stream)
     if r.status_code != 200:
         raise AIError(r.status_code, r.text)
     return r
@@ -127,9 +133,9 @@ def _retry_with_next_model(e):
     return e.status in (400, 404, 429, 503)
 
 
-def stream(system, messages, max_tokens=600):
-    """Yield the reply text piece by piece."""
-    key = get_key()
+def stream(system, messages, max_tokens=600, key=None):
+    """Yield the reply text piece by piece. `key`: pass it when calling from a background thread."""
+    key = key or get_key()
     if not key:
         raise AIError(401, "No API key")
     last = None
@@ -137,7 +143,7 @@ def stream(system, messages, max_tokens=600):
         got_text = False
         try:
             r = _post(key, model, system, messages, max_tokens, True)
-            for raw in r.iter_lines():          # raw bytes: decode as UTF-8 ourselves (requests would guess Latin-1)
+            for raw in r.iter_lines(chunk_size=None):   # chunk_size=None: hand over each streamed event as it arrives; raw bytes: decode as UTF-8 ourselves (requests would guess Latin-1)
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
                 if not raw or not raw.startswith("data:"):
@@ -160,9 +166,23 @@ def stream(system, messages, max_tokens=600):
     raise last or AIError(404, "No model available")
 
 
-def complete(system, user_text, max_tokens=500):
+def with_placeholder(gen, ph):
+    """Clear the "Thinking…" placeholder `ph` as soon as the first token arrives (or when the stream fails)."""
+    first = True
+    try:
+        for tok in gen:
+            if first:
+                ph.empty()
+                first = False
+            yield tok
+    finally:
+        if first:
+            ph.empty()
+
+
+def complete(system, user_text, max_tokens=500, key=None):
     """One-shot (non-streaming) reply as a string."""
-    key = get_key()
+    key = key or get_key()
     if not key:
         raise AIError(401, "No API key")
     last = None
