@@ -1,0 +1,11 @@
+streamlit>=1.40
+librosa>=0.10
+numpy
+scipy
+soundfile
+matplotlib
+pandas
+pillow
+openai-whisper
+pretty_midi
+requests

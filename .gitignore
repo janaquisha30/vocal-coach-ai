@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -222,3 +223,10 @@ venv/
 __pycache__/
 *.db
 recordings/
+=======
+venv/
+__pycache__/
+.streamlit/secrets.toml
+harmonaiz.db
+desktop.ini
+>>>>>>> cf3e635 (HarmonAIz)
