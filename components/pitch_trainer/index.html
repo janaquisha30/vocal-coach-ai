@@ -76,7 +76,7 @@ const std=a=>{const m=mean(a);return Math.sqrt(mean(a.map(v=>(v-m)*(v-m))))};
 function send(type,extra){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type},extra||{}),"*")}
 function setHeight(){send("streamlit:setFrameHeight",{height:$("app").offsetHeight+10})}
 
-let cfg=null,cfgKey="",S=null,ac=null,micStream=null,an=null,buf=null,gOsc=null,gGain=null,level=0,speed=1;
+let cfg=null,cfgKey="",S=null,ac=null,micStream=null,an=null,buf=null,gOsc=null,gGain=null,level=0,speed=1,rec=null,recChunks=[],recFailed=false;
 
 /* ---- YIN pitch detection (fast, low latency) ---- */
 function yin(x,sr,o2){
@@ -120,7 +120,46 @@ async function initAudio(){
   }
 }
 
+/* ---- optional: record the microphone during the run (cfg.recordAudio), so the page can check the lyrics afterwards ----
+   The recorder pauses whenever the run is paused, so the audio holds only the singing time (no gaps). The count-in is skipped.
+   The audio never leaves this computer: it goes to the Streamlit page, which hands it to Whisper locally. */
+function pickMime(){
+  if(typeof MediaRecorder==="undefined"||!MediaRecorder.isTypeSupported)return "";
+  for(const m of ["audio/webm;codecs=opus","audio/webm","audio/ogg;codecs=opus","audio/mp4"])if(MediaRecorder.isTypeSupported(m))return m;
+  return "";
+}
+function startRec(){
+  if(typeof MediaRecorder==="undefined"||!micStream){recFailed=true;return}
+  try{
+    const mime=pickMime();
+    const r=new MediaRecorder(micStream,Object.assign({audioBitsPerSecond:64000},mime?{mimeType:mime}:{}));
+    recChunks=[];r.ondataavailable=e=>{if(e.data&&e.data.size)recChunks.push(e.data)};
+    r.start(1000);rec=r;
+  }catch(e){rec=null;recFailed=true}
+}
+function syncRec(){
+  if(!cfg||!S||!cfg.recordAudio||recFailed)return;
+  const want=S.running&&!S.finished&&S.t>=cfg.lead-0.3;
+  if(want){if(!rec)startRec();else if(rec.state==="paused")rec.resume()}
+  else if(rec&&rec.state==="recording")rec.pause();
+}
+function recDiscard(){
+  const r=rec;rec=null;recChunks=[];
+  if(r){r.ondataavailable=null;r.onstop=null;try{if(r.state!=="inactive")r.stop()}catch(e){}}
+}
+function toB64(blob){return new Promise((ok,no)=>{const f=new FileReader();f.onload=()=>ok(String(f.result).split(",")[1]||"");f.onerror=()=>no(f.error);f.readAsDataURL(blob)})}
+function stopRec(){
+  return new Promise(done=>{
+    if(!rec){done(null);return}
+    const r=rec;rec=null;
+    const pack=async()=>{try{const blob=new Blob(recChunks,{type:r.mimeType||"audio/webm"});recChunks=[];done(blob.size?{data:await toB64(blob),type:blob.type}:null)}catch(e){done(null)}};
+    r.onstop=pack;
+    try{if(r.state!=="inactive")r.stop();else pack()}catch(e){done(null)}
+  });
+}
+
 function reset(){
+  recDiscard();recFailed=false;
   const ms=cfg.notes.map(n=>n.midi);let lo=Math.min(...ms)-3,hi=Math.max(...ms)+3;
   while(hi-lo<9){hi++;if(hi-lo<9)lo--}
   const last=cfg.notes[cfg.notes.length-1];
@@ -139,22 +178,42 @@ function upcomingIdx(t){if(t==null)t=S.t;for(let i=0;i<cfg.notes.length;i++)if(c
    gateAbs/floorMul: the room's noise level is measured during the count-in; quieter frames are ignored.
    onsetRel/holdRel: relative to how loud you have been singing lately. Starting to "hear" a voice needs a louder sound
      than keeping hold of one, so breath, buzz and fry between notes cannot start a pitch, but soft note endings are kept.
-   fallback: YIN's weaker "best guess" must be this clean (lower = stricter).
-   A pitch close to the current one (<= step semitones) is accepted at once (vibrato, slides). A bigger jump, or the first
-   pitch after silence, must be seen in consecutive frames that agree (2 for a normal jump, 3 for a leap of 7+ semitones
-   or a first note), so a single stray frame never reaches the screen or the score. */
-const DET={gateAbs:0.008,floorMul:2.5,onsetRel:0.15,holdRel:0.06,decay:0.99,fallback:0.22,step:1.2,agree:0.8};
+   fallback: YIN's weaker "best guess" must be this clean (lower = stricter); it is only ever used to keep following a pitch.
+   A pitch close to the one being held (<= step semitones) is accepted at once (vibrato, slides).
+   Anything else (a new note, a leap, the first pitch after silence) has to prove itself, and the SONG decides how much:
+     - "expected": within ctxSemis semitones of a note the melody has around now (from ctxLead s before it starts to ctxAfter s after
+       it ends; only ctxAfterNew s after for a pitch that starts from silence, so blips in the pauses do not count). A fast note or
+       leap the song really contains is believed after needIn agreeing frames (about 66 ms) with clarity >= clIn, so quick notes still count.
+     - "unexpected": a pitch the song does not contain around now (breath, fry, a stray octave, room noise). It must stay put for
+       needOut frames (about 165 ms) AND be very clean (clarity >= clOut) before it reaches the screen or the score.
+   (Frames overlap by about 25%, so a few agreeing frames are weaker evidence than they look: hence the stricter unexpected rule.) */
+const DET={gateAbs:0.008,floorMul:2.5,onsetRel:0.15,holdRel:0.06,decay:0.99,fallback:0.25,step:1.2,agree:0.8,
+  ctxSemis:2.5,ctxLead:0.3,ctxAfter:0.35,ctxAfterNew:0.15,needIn:2,needOut:5,clIn:0.8,clOut:0.9};
 function accept(m){S.med.push(m);if(S.med.length>3)S.med.shift();S.userMidi=median(S.med);S.lastVoiced=S.t;S.voiceLvl=Math.max(S.voiceLvl,level);S.pc=[]}
+/* distance (semitones) from pitch m to the nearest note the melody has around time t; octave-folded when any octave is allowed.
+   A note counts from ctxLead s before it starts (singers come in early) until `after` s after it ends (late finishes). */
+function ctxDist(m,t,after){
+  let best=99;
+  for(const n of cfg.notes){
+    if(t<n.start-DET.ctxLead)break;                   /* notes are in time order */
+    if(t>n.start+n.dur+after)continue;
+    let d=m-n.midi;if(cfg.allowOctave)d=(((d+6)%12)+12)%12-6;
+    d=Math.abs(d);if(d<best)best=d;
+  }
+  return best;
+}
 function track(r){
   let ok=false;
   if(r){
-    const m=r.midi,d=S.userMidi==null?99:Math.abs(m-S.userMidi);
+    const m=r.midi,c=r.clarity,d=S.userMidi==null?99:Math.abs(m-S.userMidi);
     if(d<=DET.step){accept(m);ok=true}
     else{
-      const pc=S.pc;if(pc.length&&Math.abs(m-pc[pc.length-1])>DET.agree)pc.length=0;
-      pc.push(m);
-      const need=S.userMidi==null||d>=7?3:2;
-      if(pc.length>=need){S.med=pc.slice(-3);S.userMidi=median(S.med);S.lastVoiced=S.t;S.voiceLvl=Math.max(S.voiceLvl,level);S.pc=[];ok=true}
+      const pc=S.pc;if(pc.length&&Math.abs(m-pc[pc.length-1].m)>DET.agree)pc.length=0;
+      pc.push({m,c});
+      const exp=ctxDist(m,S.t,S.userMidi==null?DET.ctxAfterNew:DET.ctxAfter)<=DET.ctxSemis,need=exp?DET.needIn:DET.needOut;
+      if(pc.length>=need&&mean(pc.slice(-need).map(x=>x.c))>=(exp?DET.clIn:DET.clOut)){
+        S.med=pc.slice(-3).map(x=>x.m);S.userMidi=median(S.med);S.lastVoiced=S.t;S.voiceLvl=Math.max(S.voiceLvl,level);S.pc=[];ok=true;
+      }
     }
   }else S.pc=[];
   if(!ok&&S.t-S.lastVoiced>0.2){S.userMidi=null;S.med=[]}
@@ -205,8 +264,13 @@ function finish(){
   const all=[].concat(...S.per.map(p=>p.devs));
   const stds=S.per.filter(p=>p.devs.length>=5).map(p=>std(p.devs));
   const nv=S.per.reduce((a,p)=>a+p.voiced,0);
-  send("streamlit:setComponentValue",{dataType:"json",value:{id:cfg.id+"-"+Date.now(),exercise:cfg.title,accuracy:S.frames?100*S.hits/S.frames:0,
-    bias:all.length?median(all):0,stability:stds.length?mean(stds):null,voicedPct:S.frames?100*nv/S.frames:0,notes:per,duration:S.wall,tolerance:cfg.tolerance,guide:$("guide").checked}});
+  const value={id:cfg.id+"-"+Date.now(),exercise:cfg.title,accuracy:S.frames?100*S.hits/S.frames:0,
+    bias:all.length?median(all):0,stability:stds.length?mean(stds):null,voicedPct:S.frames?100*nv/S.frames:0,notes:per,duration:S.wall,tolerance:cfg.tolerance,guide:$("guide").checked};
+  /* with the lyric check on, the recording is attached to the result (audioError = the browser could not record) */
+  stopRec().then(a=>{
+    if(a){value.audio=a.data;value.audioType=a.type}else if(cfg.recordAudio)value.audioError=true;
+    send("streamlit:setComponentValue",{dataType:"json",value});
+  });
 }
 
 /* ---- drawing ---- */
@@ -330,6 +394,7 @@ function loop(ts){
     if(acc>=0.033){acc=0;try{sample()}catch(e){}}
     if(S.t>=S.total)finish();
   }
+  syncRec();
   draw();if(ts-uiAt>80){uiAt=ts;ui()}
   requestAnimationFrame(loop);
 }
@@ -342,7 +407,7 @@ $("play").onclick=async()=>{
 $("rst").onclick=()=>{if(cfg){reset()}};
 $("end").onclick=()=>{if(cfg&&!S.finished){if(S.frames>0)finish();else reset()}};
 $("spd").onchange=e=>{speed=parseFloat(e.target.value)};
-window.addEventListener("pagehide",()=>{if(micStream)micStream.getTracks().forEach(t=>t.stop());if(ac)ac.close()});
+window.addEventListener("pagehide",()=>{recDiscard();if(micStream)micStream.getTracks().forEach(t=>t.stop());if(ac)ac.close()});
 new ResizeObserver(()=>{fit();setHeight()}).observe($("app"));
 
 function onRender(args){
