@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import sys
@@ -33,6 +34,8 @@ SP_SYSTEM = """You are the AI Vocal Coach inside HarmonAIz. The user is on the S
 microphone with signal processing (not AI); cents are relative to the target note (100 cents = one semitone), negative = flat,
 positive = sharp. "Accuracy" is the share of singing within the tolerance of the target note; "in-key score" is the share of
 singing close to ANY note used in the melody. Lyric accuracy comes from Whisper, a speech model, so sung words can be misheard.
+When a line has both a pitch result and a lyric result, use them together (for example, a line that is flat AND loses words is
+probably being sung too fast or too high). Never treat a missed word as certain: it may only have been misheard.
 Explain in plain, friendly language, stay under about 150 words unless asked for more, never invent data, and suggest one concrete
 tip when it helps. Never push the voice: comfortable volume, no strain. If the user asks why the pitch circle moves when they are
 not singing, the cause is almost always the guide tone or speaker sound being picked up by the microphone: use headphones.
@@ -154,9 +157,47 @@ with st.expander("Listen to the melody first"):
     st.audio(preview(notes, LEAD), format="audio/wav")
     st.caption("A simple synthesized melody so you know how it goes.")
 
+# ---------- Lyric check options (used by the live run and by the record-the-whole-song fallback) ----------
+plain = built["plain"]
+lyr_on, lyr_size = False, "base"
+if plain.strip() and lu.WHISPER_OK and lu.ffmpeg_ok():
+    o1, o2 = st.columns([4, 1], vertical_alignment="center")
+    lyr_on = o1.checkbox("Also check my lyrics after the run (Whisper)", value=True, key="sp_lyr_on",
+                         help="Your voice is recorded in the browser during the run, and Whisper checks it on this computer when you "
+                              "finish. Nothing is sent to an online service and the recording is not saved.")
+    lyr_size = o2.selectbox("Whisper model", ["tiny", "base", "small"], index=1, label_visibility="collapsed",
+                            key="sp_lyr_size", help="tiny = fastest, small = most accurate but slower.")
+elif plain.strip():
+    st.caption("Lyric check is off: install `openai-whisper` and `ffmpeg` to turn it on (see setup notes).")
+if lyr_on:
+    lu.prewarm(lyr_size)      # load the Whisper model in the background while the user sings, not after the run
+
+
+def live_lyrics(r):
+    """Whisper check of the audio recorded during a live run. Done once per run and kept in session state,
+    so coach chats and other reruns never repeat it. Returns None (check off), {"error": ...} or {"cmp", "heard", ...}."""
+    if not (lyr_on and r):
+        return None
+    cached = st.session_state.get("sp_live_lyr")
+    if cached and cached.get("id") == r["id"]:
+        return cached
+    if not r.get("audio"):
+        out = {"id": r["id"], "error": "Your browser could not record audio for the lyric check (Chrome or Edge work best), "
+                                       "so only the pitch was scored."}
+    else:
+        try:
+            with st.spinner("Checking your lyrics… (the very first time this also downloads the Whisper model, which can take a minute)"):
+                heard = lu.transcribe_bytes(base64.b64decode(r["audio"]), lu.suffix_for(r.get("audioType")), lyr_size)
+            out = {"id": r["id"], "song": title, "heard": heard, "cmp": lu.compare(plain, heard["text"])}
+        except Exception as e:
+            out = {"id": r["id"], "error": f"Lyric check failed: {e}"}
+    st.session_state["sp_live_lyr"] = out
+    return out
+
+
 # ---------- Live karaoke trainer ----------
 base = {"title": title, "tolerance": TOL[level], "allowOctave": allow_oct, "lead": LEAD, "grace": 0.4, "latency": 0.15, "guideOn": guide_on, "guideGain": 0.16,
-        "notes": notes, "lines": built["lines"]}
+        "recordAudio": bool(lyr_on), "notes": notes, "lines": built["lines"]}
 digest = hashlib.md5(json.dumps(base, sort_keys=True).encode()).hexdigest()[:10]
 st.caption("Press play and allow the microphone. Follow the bars; the circle is your voice. "
            "Pop-ups tell you to go higher or lower in real time. "
@@ -168,17 +209,27 @@ st.caption("Press play and allow the microphone. Follow the bars; the circle is 
 res = pitch_trainer({**base, "id": digest}, key=f"trainer_{digest}")
 
 # ---------- Results ----------
+lyr_live = None
 if res:
     lab = stability_label(res.get("stability"))
     st.subheader("Your results")
     line_rows = []
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Pitch accuracy", f"{res['accuracy']:.0f}%")
-    c2.metric("Pitch stability", lab)
-    c3.metric("Time singing", f"{res['voicedPct']:.0f}%")
+    m_cols = st.columns(4 if lyr_on else 3)
+    m_cols[0].metric("Pitch accuracy", f"{res['accuracy']:.0f}%")
+    m_cols[1].metric("Pitch stability", lab)
+    m_cols[2].metric("Time singing", f"{res['voicedPct']:.0f}%")
+    lyr_live = live_lyrics(res)       # Whisper runs here, once per run; the pitch numbers above are already on screen
+    if lyr_on:
+        la = lyr_live["cmp"]["accuracy"] if lyr_live and "cmp" in lyr_live else None
+        m_cols[3].metric("Lyric accuracy", f"{la:.0f}%" if la is not None else "N/A")
 
     def tendency(avg):
         return "—" if avg is None else "On target" if abs(avg) < 20 else f"{'Sharp' if avg > 0 else 'Flat'} by {abs(avg):.0f} cents"
+
+    # one lyric result per lyric line, in the same order as the lines of the song
+    scores = lu.line_scores(lyr_live["cmp"]) if lyr_live and "cmp" in lyr_live else None
+    if scores is not None and len(scores) != len(built["lines"]):
+        scores = None
 
     per = res["notes"]
     if built["lines"]:
@@ -187,10 +238,24 @@ if res:
             if not idx:
                 continue
             cents = [per[i]["avgCents"] for i in idx if per[i]["avgCents"] is not None]
-            line_rows.append({"Line": L["text"], "On pitch": f"{sum(per[i]['onPitch'] for i in idx) / len(idx):.0f}%",
-                              "Tendency": tendency(sum(cents) / len(cents) if cents else None)})
+            row = {"Line": L["text"], "On pitch": f"{sum(per[i]['onPitch'] for i in idx) / len(idx):.0f}%",
+                   "Tendency": tendency(sum(cents) / len(cents) if cents else None)}
+            if scores is not None:
+                pct, missed = scores[li]
+                row["Lyrics"] = ("—" if pct is None else "All words heard" if not missed else
+                                 f"{pct:.0f}% (missed: {', '.join(missed[:4])}{'…' if len(missed) > 4 else ''})")
+            line_rows.append(row)
         if line_rows:
             st.dataframe(pd.DataFrame(line_rows), use_container_width=True, hide_index=True)
+    if lyr_live and "error" in lyr_live:
+        st.warning(lyr_live["error"])
+    elif lyr_live and "cmp" in lyr_live:
+        with st.expander("Lyrics: what was heard", expanded=True):
+            st.markdown(lu.render_html(lyr_live["cmp"]["lines"]), unsafe_allow_html=True)
+            st.caption("Underlined words were missed or unclear. Whisper is built for speech, so sung words can be "
+                       "misheard even when you sang them correctly.")
+            st.write("**What Whisper heard:** " + (lyr_live["heard"]["text"] or "No words detected."))
+            st.caption(f"Average confidence: {lyr_live['heard']['confidence'] * 100:.0f}%")
     with st.expander("Note by note"):
         st.dataframe(pd.DataFrame([{"Note": n["note"], "On pitch": f"{n['onPitch']}%", "Singing detected": f"{n['voiced']}%",
                                     "Average error": "—" if n["avgCents"] is None else f"{n['avgCents']:+d} cents"} for n in per]),
@@ -199,20 +264,12 @@ if res:
     db.add_session(f"Song Practice: {title}", res.get("duration", 0), res["accuracy"], None if lab == "n/a" else lab,
                    key=res["id"])     # key: the live result stays on screen across reruns, save it once
 
-# ---------- Alternative: record the whole song (adds the Whisper lyric check) ----------
-plain = built["plain"]
-with st.expander("Prefer to record the whole song? (also checks your lyrics)"):
-    lyr_on, lyr_size = False, "base"
+# ---------- Fallback: record the whole song instead (also checks the lyrics) ----------
+with st.expander("Live mode not working? Record the whole song instead"):
     if not plain.strip():
         st.caption("Lyric check needs lyrics for this song.")
-    elif lu.WHISPER_OK and lu.ffmpeg_ok():
-        o1, o2 = st.columns([3, 1], vertical_alignment="center")
-        lyr_on = o1.checkbox("Also check my lyrics (Whisper)", value=True, key="sp_lyr_on",
-                             help="Whisper listens to your recording and compares the words to the song lyrics.")
-        lyr_size = o2.selectbox("Whisper model", ["tiny", "base", "small"], index=1, label_visibility="collapsed",
-                                key="sp_lyr_size", help="tiny = fastest, small = most accurate but slower.")
-    else:
-        st.caption("Lyric check is off: install `openai-whisper` and `ffmpeg` to turn it on (see setup notes).")
+    elif lyr_on:
+        st.caption("Your lyrics will be checked too (see the option above the player).")
 
     st.audio(preview(notes, LEAD), format="audio/wav")
     source = audio_source("sp", "Sing the song")
@@ -287,7 +344,7 @@ with st.expander("Prefer to record the whole song? (also checks your lyrics)"):
                        "misheard even when you sang them correctly.")
             with st.expander("What Whisper heard"):
                 st.write(lyr["heard"]["text"] or "No words detected.")
-                st.caption(f"Average word confidence: {lyr['heard']['confidence'] * 100:.0f}%")
+                st.caption(f"Average confidence: {lyr['heard']['confidence'] * 100:.0f}%")
         st.pyplot(au.plot_pitch(rec["times"], rec["midi"]))
 
 
@@ -296,7 +353,7 @@ def cents_text(v):
     return "n/a" if v is None else f"{v:+.0f} cents"
 
 
-def song_facts(live, live_lab, line_rows, rec, lyr):
+def song_facts(live, live_lab, line_rows, rec, lyr, live_lyr=None):
     guide_now = bool(live.get("guide", guide_on)) if live else guide_on     # the switch inside the player can differ from the box above
     ms = [n["midi"] for n in notes]
     lines = [f"- Song: {title} ({'built-in library' if source_kind == 'Song library' else 'uploaded MIDI'})",
@@ -313,8 +370,13 @@ def song_facts(live, live_lab, line_rows, rec, lyr):
         lines.append(f"- Latest live run: accuracy {live['accuracy']:.0f}%, stability {live_lab}"
                      + (f" (about {stab:.0f} cents of wobble)" if stab is not None else "")
                      + f", singing detected {live['voicedPct']:.0f}% of the time, overall tendency {cents_text(live.get('bias'))}")
+        if live_lyr and "cmp" in live_lyr and live_lyr["cmp"]["accuracy"] is not None:
+            missed = ", ".join(live_lyr["cmp"]["missed"][:12]) or "none"
+            lines.append(f"- Lyric accuracy for that live run (Whisper, may mishear sung words): {live_lyr['cmp']['accuracy']:.0f}%; "
+                         f"missed or unclear words: {missed}")
         for r in line_rows[:12]:
-            lines.append(f'  - Line "{r["Line"]}": {r["On pitch"]} on pitch, {r["Tendency"]}')
+            lines.append(f'  - Line "{r["Line"]}": {r["On pitch"]} on pitch, {r["Tendency"]}'
+                         + (f', lyrics: {r["Lyrics"]}' if "Lyrics" in r else ""))
         if not line_rows:
             weak = [f"{n['note']} ({n['onPitch']}%, {cents_text(n.get('avgCents'))})" for n in live["notes"] if n["onPitch"] < 60][:6]
             if weak:
@@ -334,7 +396,7 @@ rec = st.session_state.get("sp")
 rec = rec if rec and rec.get("song") == title else None
 lyr = st.session_state.get("sp_lyrics")
 lyr = lyr if rec and lyr and lyr["song"] == title else None
-facts = song_facts(res, lab if res else None, line_rows if res else [], rec, lyr)
+facts = song_facts(res, lab if res else None, line_rows if res else [], rec, lyr, lyr_live)
 sig = (title, res["id"] if res else None, rec["n"] if rec else None)
 if st.session_state.get("sp_sig") != sig:
     st.session_state["sp_sig"] = sig
