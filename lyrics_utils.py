@@ -4,13 +4,13 @@ It is optional: if `openai-whisper` or `ffmpeg` is missing, the app still works 
 import difflib
 import html
 import importlib.util
+import math
 import os
 import re
 import shutil
 import tempfile
+import threading
 from pathlib import Path
-
-import streamlit as st
 
 # find_spec only checks that the package is installed. Importing whisper loads PyTorch (many seconds),
 # so that import is postponed until a lyric check is actually run.
@@ -22,38 +22,79 @@ def ffmpeg_ok():
     return shutil.which("ffmpeg") is not None
 
 
-@st.cache_resource(show_spinner="Loading the Whisper model (the first run downloads it)…")
+_MODELS, _WARMING, _LOAD_LOCK = {}, set(), threading.Lock()
+
+
 def _load_model(size):
-    import whisper
-    return whisper.load_model(size)
+    """The Whisper model, loaded once per size and kept for the life of the app (thread-safe)."""
+    with _LOAD_LOCK:
+        if size not in _MODELS:
+            import whisper
+            _MODELS[size] = whisper.load_model(size)       # the first time ever, this also downloads the model
+        return _MODELS[size]
 
 
-def transcribe(uploaded, model_size="base", language="en", no_speech_threshold=0.6):
-    """Transcribe a recorded/uploaded audio file. Returns text, average word confidence and word timings."""
+def prewarm(size="base"):
+    """Start loading the model in a background thread (once per size). Importing PyTorch and loading the model is the slow
+    part of the first lyric check, so call this while the user is still singing: it is ready by the time the run ends."""
+    if not (WHISPER_OK and ffmpeg_ok()) or size in _MODELS or size in _WARMING:
+        return
+    _WARMING.add(size)
+
+    def work():
+        try:
+            _load_model(size)
+        except Exception:
+            pass                                            # the real check will report the problem
+        finally:
+            _WARMING.discard(size)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def suffix_for(mime):
+    """File extension for audio recorded by the browser (MediaRecorder), from its MIME type."""
+    m = (mime or "").lower()
+    return ".ogg" if "ogg" in m else ".mp4" if ("mp4" in m or "aac" in m) else ".webm"
+
+
+def transcribe_bytes(data, suffix=".wav", model_size="base", language="en", no_speech_threshold=0.6, word_timestamps=False):
+    """Transcribe audio given as bytes (an upload, or the recording made during a live run).
+    Returns text, an average confidence (0-1) and, only if word_timestamps=True, word timings.
+    Made faster on purpose: no word timestamps (extra alignment pass nobody reads) and temperature 0 (Whisper otherwise
+    re-decodes up to 5 more times whenever it is unsure, which happens a lot with sung words)."""
     import torch
-    suffix = Path(getattr(uploaded, "name", "") or "").suffix or ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-        f.write(uploaded.getvalue())
+        f.write(data)
         path = f.name
     try:
         result = _load_model(model_size).transcribe(
-            path, language=language, word_timestamps=True,
+            path, language=language, word_timestamps=word_timestamps, temperature=0.0,
             fp16=torch.cuda.is_available(), condition_on_previous_text=False)
     finally:
         try:
             os.remove(path)
         except OSError:
             pass
-    texts, words = [], []
+    texts, words, seg_conf = [], [], []
     for seg in result.get("segments", []):
         if seg.get("no_speech_prob", 0.0) >= no_speech_threshold:
             continue
         texts.append(seg["text"].strip())
+        if "avg_logprob" in seg:
+            seg_conf.append(math.exp(min(0.0, seg["avg_logprob"])))
         for w in seg.get("words", []):
             words.append({"word": w["word"].strip(), "start": round(w["start"], 2),
                           "end": round(w["end"], 2), "probability": round(w.get("probability", 0.0), 3)})
-    conf = sum(w["probability"] for w in words) / len(words) if words else 0.0
+    conf = (sum(w["probability"] for w in words) / len(words) if words else
+            sum(seg_conf) / len(seg_conf) if seg_conf else 0.0)
     return {"text": " ".join(texts).strip(), "confidence": conf, "words": words}
+
+
+def transcribe(uploaded, model_size="base", language="en", no_speech_threshold=0.6):
+    """Transcribe a recorded/uploaded audio file. Returns text, average word confidence and word timings."""
+    suffix = Path(getattr(uploaded, "name", "") or "").suffix or ".wav"
+    return transcribe_bytes(uploaded.getvalue(), suffix, model_size, language, no_speech_threshold)
 
 
 def _norm(word):
@@ -84,6 +125,19 @@ def compare(target_lyrics, heard_text):
         out.append(row)
     missed = [flat[i] for i in scored if not matched[i]]
     return {"accuracy": accuracy, "lines": out, "missed": missed}
+
+
+def line_scores(cmp_result):
+    """Per lyric line, from compare(): [(percent of words heard or None, [missed words]), ...] in the same order as the
+    lyric lines, so a line's lyric result can sit beside its pitch result."""
+    out = []
+    for row in cmp_result["lines"]:
+        scored = [(w, ok) for w, ok in row if _norm(w)]
+        if not scored:
+            out.append((None, []))
+            continue
+        out.append((sum(ok for _, ok in scored) / len(scored) * 100, [w for w, ok in scored if not ok]))
+    return out
 
 
 def render_html(lines):
