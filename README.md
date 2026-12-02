@@ -33,12 +33,14 @@ The application serves as a supplementary vocal training tool rather than a repl
 | Technology | Purpose |
 |---|---|
 | Python | Core backend and AI development |
+| Streamlit | Web framework for the user interface |
 | Whisper AI | Automatic speech recognition and lyric transcription |
-| Hugging Face API | AI model integration |
-| Qwen 2.5 | AI-powered feedback generation |
-| Librosa | Audio processing and musical feature extraction |
-| PyTorch | Machine learning model development |
-| WebRTC | Real-time audio communication |
+| Groq API | Fast LLM inference (openai/gpt-oss-20b) |
+| Librosa | Audio processing and pitch extraction (PYIN) |
+| PyTorch | Machine learning model support |
+| Web Audio API | Real-time pitch detection in the browser (YIN algorithm) |
+| SQLite | *(Replaced by Streamlit Session State for privacy)* |
+
 
 ## System Workflow
 
@@ -76,7 +78,7 @@ vocal-coach-ai/
 **Prerequisites**
 - Python 3.10 or later
 - Git
-- A Hugging Face account and API access
+- A Groq account and API key
 - A compatible microphone and audio input device
 
 **Clone the repository**
@@ -124,7 +126,7 @@ Do not commit API keys, access tokens, or other sensitive credentials.
 
 **Project Members**
 
-- Jana Quisha Salamatin
+- Jana Quisha G. Salamatin
 - Zia Caira M. Juaiting
 - Erin Dayle Fernandez
 
