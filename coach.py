@@ -1,4 +1,5 @@
-"""Floating AI Coach: a round logo button on every page that opens a chat panel.
+"""AI Coach: a round logo button on every page that opens a chat panel, AND the chat of the full AI Coach page.
+Both show ONE shared conversation (st.session_state["coach_chat"]) and one "share my results" switch.
 Memory lives only in the visitor's Streamlit session (nothing is saved to disk)."""
 import base64
 import threading
@@ -9,9 +10,11 @@ import streamlit as st
 
 import ai
 import coach_logic as cl
+import db
 
 ASSETS = Path(__file__).parent / "assets"
 STARTERS = ["What should I practice next?", "Why do I sing flat?", "How should I warm up?"]
+PAGE_STARTERS = ["How should I warm up my voice?", "Why do I sing flat?", "What should I practice next?"]
 
 # ---- Floating logo button: change these to resize it (pixels) ----
 FAB_SIZE = 96          # desktop
@@ -69,6 +72,7 @@ def _logo_uri():
 # The reply is generated in a background thread that does NOT depend on the script run. Streamlit stops a script run
 # whenever the user clicks something else or changes page, which used to kill the streaming reply. Now the thread keeps
 # going; every later run (on any page) picks the finished reply up and adds it to the chat.
+# The floating coach and the full AI Coach page both use this same engine and the same chat list.
 
 @st.cache_resource
 def _jobs():
@@ -90,18 +94,28 @@ def _pending():
     return bool(j and not j["done"])
 
 
+def _context():
+    """What the coach may know about this visit. One switch, shared by both surfaces, decides whether results are included."""
+    ss = st.session_state
+    if not ss.get("coach_share", True):
+        return "Results: not shared by the user."
+    return cl.session_context(ss, db.get_stats(), db.all_sessions(), db.latest_voice_type(), db.latest_range())
+
+
 def _start_job(msgs):
     """Start writing a reply in a background thread. Everything that needs st.session_state is read here, in the
     script thread, because the background thread cannot access it."""
     ss = st.session_state
-    system = cl.SYSTEM.format(page=ss.get("_coach_page", "HarmonAIz"), session=cl.summarize_session(ss))
+    page = ss.get("_coach_page", "HarmonAIz")
+    system = cl.build_system(page, _context())
+    max_tokens = 700 if page == "AI Vocal Coach" else 600
     key = ai.get_key()
     msgs = list(msgs)
     job = {"text": "", "done": False, "error": None}
 
     def run():
         try:
-            for piece in ai.stream(system, msgs, max_tokens=600, key=key):
+            for piece in ai.stream(system, msgs, max_tokens=max_tokens, key=key):
                 job["text"] += piece
         except Exception as e:  # network, rate limit, bad key...
             job["error"] = e
@@ -135,6 +149,57 @@ def _collect():
     return True
 
 
+def ask(question):
+    """Add a question to the shared chat and start writing the reply in the background. The caller then reruns the app,
+    so the page shows the question and a live reply. Returns False if a reply is already being written."""
+    ss = st.session_state
+    if _pending():
+        return False
+    chat = ss.setdefault("coach_chat", [])
+    ss.pop("_coach_error", None)
+    chat.append({"role": "user", "content": question})
+    msgs = chat[-20:]
+    while msgs and msgs[0]["role"] != "user":
+        msgs = msgs[1:]
+    _start_job(msgs)
+    return True
+
+
+def reset_chat():
+    """New chat for BOTH surfaces. A reply that is still being written is thrown away."""
+    ss = st.session_state
+    _jobs().pop(ss.get("_coach_sid"), None)
+    ss["coach_chat"] = []
+    ss.pop("_coach_error", None)
+
+
+def share_toggle(label, key):
+    """The 'share my results with the coach' switch. The value lives under one session key ("coach_share"), so the switch
+    on the full page and the one in the floating panel always agree (a widget's own state is dropped on pages that do not draw it)."""
+    ss = st.session_state
+
+    def _sync():
+        ss["coach_share"] = ss[key]
+
+    st.toggle(label, value=ss.get("coach_share", True), key=key, on_change=_sync,
+              help="When off, the coach does not see your results from this visit.")
+    return ss.get("coach_share", True)
+
+
+def _live_reply(avatar):
+    """The reply that is being written right now (maybe partly there), or the last error."""
+    job = _job()
+    if job and not job["done"]:
+        with st.chat_message("assistant", avatar=avatar):
+            if job["text"]:
+                st.markdown(job["text"] + " ▌")
+            else:
+                st.caption("Thinking…")
+    elif st.session_state.get("_coach_error"):
+        st.error(st.session_state["_coach_error"])
+
+
+# ---------------------------------------------------------------- floating panel
 def _panel():
     """Runs as a fragment: typing and sending only rerun this panel, not the whole page.
     While a reply is being written it is wrapped with run_every=1 (see render_fab) so the text keeps updating."""
@@ -183,16 +248,7 @@ def _panel():
         for m in chat:
             with st.chat_message(m["role"], avatar=avatar if m["role"] == "assistant" else None):
                 st.markdown(m["content"])
-
-        job = _job()
-        if job and not job["done"]:       # the reply that is being written right now (may be partly there)
-            with st.chat_message("assistant", avatar=avatar):
-                if job["text"]:
-                    st.markdown(job["text"] + " ▌")
-                else:
-                    st.caption("Thinking…")
-        elif ss.get("_coach_error"):
-            st.error(ss["_coach_error"])
+        _live_reply(avatar)
 
     with st.container(key="coach_input"):
         with st.form("coach_form", clear_on_submit=True, border=False):
@@ -203,26 +259,22 @@ def _panel():
         question = typed.strip()
 
     if question and not pending:
-        ss.pop("_coach_error", None)
-        chat.append({"role": "user", "content": question})
-        msgs = chat[-20:]
-        while msgs and msgs[0]["role"] != "user":
-            msgs = msgs[1:]
-        _start_job(msgs)
+        ask(question)
         st.rerun(scope="app")             # re-render with polling switched on
 
-    if (chat or pending) and st.button("New chat", key="coach_clear"):
-        _jobs().pop(ss.get("_coach_sid"), None)     # a reply still being written is thrown away
-        ss["coach_chat"] = []
-        ss.pop("_coach_error", None)
+    share_toggle("Share my results with the coach", "coach_share_fab")
+    n1, n2 = st.columns(2)
+    if (chat or pending) and n1.button("New chat", key="coach_clear", use_container_width=True):
+        reset_chat()
         st.rerun(scope="app")
+    n2.page_link("pages/8_AI_Coach.py", label="Full page", icon=":material/open_in_full:")
     st.caption("AI can make mistakes. Not medical advice. Messages are sent to an online AI service; nothing is stored after your visit.")
 
 
 def render_fab(page):
     st.session_state["_coach_page"] = page
     _collect()                            # a reply finished while the user was elsewhere: add it to the chat now
-    if page == "AI Vocal Coach":      # this page has its own chat; the floating button would cover its send button
+    if page == "AI Vocal Coach":      # this page has its own view of the same chat; the floating button would cover its send button
         return
 
     # FIXED: Always place at bottom right
@@ -237,3 +289,42 @@ def render_fab(page):
     with st.container(key="coach_fab_tip" if has_tip else "coach_fab"):
         with st.popover("Coach", help="Ask the AI Coach"):
             panel()
+
+
+# ---------------------------------------------------------------- full AI Coach page
+def _page_messages():
+    """The message list of the full page. A fragment, so while a reply is being written it can poll once a second."""
+    if _collect():
+        st.rerun(scope="app")             # reply finished while polling: leave polling mode and re-enable the input
+    avatar = str(ASSETS / "coach_logo.png")
+    for m in st.session_state.setdefault("coach_chat", []):
+        with st.chat_message(m["role"], avatar=avatar if m["role"] == "assistant" else None):
+            st.markdown(m["content"])
+    _live_reply(avatar)
+
+
+def render_page():
+    """The chat of the full AI Coach page: the SAME conversation as the floating coach (it carries over both ways).
+    The page file draws the intro, the API-key prompt and the privacy switch, then calls this."""
+    ss = st.session_state
+    chat = ss.setdefault("coach_chat", [])
+    pending = _pending()
+
+    (st.fragment(_page_messages, run_every=1) if pending else st.fragment(_page_messages))()
+
+    if not chat and not pending:
+        st.markdown('<p class="try-label">Try asking</p>', unsafe_allow_html=True)
+        cols = st.columns(3)
+        for i, (col, q) in enumerate(zip(cols, PAGE_STARTERS)):
+            if col.button(q, key=f"coach_ps{i}", use_container_width=True):
+                ask(q)
+                st.rerun()
+
+    prompt = st.chat_input("Ask your vocal coach", disabled=pending)
+    if prompt and prompt.strip() and not pending:
+        ask(prompt.strip())
+        st.rerun()
+
+    if (chat or pending) and st.button("Clear chat", key="coach_page_clear"):
+        reset_chat()
+        st.rerun()
