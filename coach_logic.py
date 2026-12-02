@@ -1,4 +1,5 @@
-"""Pure helpers for the floating AI Coach. No Streamlit imports, so they are easy to test."""
+"""Pure helpers for the AI Coach (the floating button AND the full AI Coach page, which share one conversation).
+No Streamlit imports, so they are easy to test."""
 _NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
@@ -7,15 +8,55 @@ def midi_name(m):
     return f"{_NAMES[m % 12]}{m // 12 - 1}"
 
 
+def fmt_duration(seconds):
+    return f"{int(seconds)} s" if seconds < 60 else f"{round(seconds / 60)} min"
+
+
 SYSTEM = """You are the AI Vocal Coach inside HarmonAIz, a singing-practice app. The user is on the "{page}" page.
 Give clear, friendly, practical advice on technique, warm-ups, pitch accuracy, breath support, range and practice routines.
-Keep answers short (under about 150 words) unless asked for more, and suggest one concrete next step when it helps.
-You can point to these features: Voice Analysis, Voice Classifier, Vocal Exercises (live pitch guide), Song Practice, AI Coach.
-Use the results below only when relevant and never invent results. In cents, negative means flat and positive means sharp.
-Voice type is only an estimate, not a professional assessment. You are not a doctor: if the user mentions pain,
-persistent hoarseness or voice loss, advise resting the voice and seeing a doctor or voice professional.
+Keep answers short (under about {words} words) unless asked for more, and suggest one concrete next step when it helps.
+You can point to these features: Voice Analysis, Voice Classifier, Vocal Exercises (warm-ups, pitch matching, scales, sustained notes, high and low notes, live pitch guide), Song Practice (sing along to a melody with lyrics), My Progress, AI Coach.
+The results below cover only the current visit and are not saved afterwards, so talk about progress "so far today", never about past days or weeks.
+Use them only when relevant and never invent results that are not listed. In cents, negative means flat and positive means sharp. Pitch accuracy needs a reference note.
+Voice type is only a rule-based estimate, not a professional assessment. Lyric results come from Whisper, a speech model, so sung words can be misheard.
+You are not a doctor: if the user mentions pain, persistent hoarseness or voice loss, advise resting the voice and seeing a doctor or voice professional.
 
 {session}"""
+
+
+def build_system(page, context):
+    """The one system prompt both coach surfaces use. The full page may answer a little longer than the small popover."""
+    return SYSTEM.format(page=page, words=200 if page == "AI Vocal Coach" else 150, session=context)
+
+
+def history_summary(stats, rows, voice_type=None, rng=None):
+    """Practice log of THIS visit (kept in the browser tab only), oldest first, plus a simple accuracy trend.
+    stats: db.get_stats(); rows: db.all_sessions() (newest first); voice_type / rng: db.latest_voice_type() / db.latest_range()."""
+    if not stats["sessions"]:
+        return "Practice log for this visit: nothing yet (the user has just started)."
+    rows = list(reversed(rows))
+    lines = [f"Practice log for THIS visit only: {stats['sessions']} results" +
+             (f", {fmt_duration(stats['seconds'])} of logged practice" if stats["seconds"] else "") + "."]
+    accs = [r["accuracy"] for r in rows if r["accuracy"] is not None]
+    if len(accs) >= 2:
+        lines.append(f"Pitch accuracy went from {accs[0]:.0f}% (first result) to {accs[-1]:.0f}% (latest), average {sum(accs) / len(accs):.0f}%.")
+    if voice_type:
+        lines.append(f"Latest estimated voice type: {voice_type}.")
+    if rng:
+        lines.append(f"Latest detected range: {rng[0]} to {rng[1]}.")
+    for r in rows[-10:]:
+        bits = [r["created_at"][11:16], r["kind"]]
+        if r["accuracy"] is not None:
+            bits.append(f"accuracy {r['accuracy']:.0f}%")
+        if r["stability"]:
+            bits.append(f"stability {r['stability']}")
+        lines.append("- " + ", ".join(bits))
+    return "\n".join(lines)
+
+
+def session_context(state, stats, rows, voice_type=None, rng=None):
+    """Everything the coach may know about this visit: the practice log plus the latest detailed results."""
+    return history_summary(stats, rows, voice_type, rng) + "\n" + summarize_session(state)
 
 
 def _results(state):
@@ -64,6 +105,11 @@ def summarize_session(state):
         if weak:
             s += "; weakest notes: " + "; ".join(_fmt_note(n) for n in weak)
         lines.append(s)
+    ll = state.get("sp_live_lyr") if hasattr(state, "get") else None
+    if isinstance(ll, dict) and isinstance(ll.get("cmp"), dict) and ll["cmp"].get("accuracy") is not None:
+        missed = ", ".join(ll["cmp"].get("missed", [])[:10]) or "none"
+        lines.append(f'- Lyric check of the latest Song Practice run ("{ll.get("song", "song")}"): {ll["cmp"]["accuracy"]:.0f}% of the words '
+                     f"were heard by Whisper (it can mishear sung words); missed or unclear: {missed}")
     va = state.get("va") if hasattr(state, "get") else None
     if isinstance(va, dict) and "low" in va:
         acc = va.get("accuracy")
